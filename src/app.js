@@ -281,6 +281,12 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.76', date: '2026-12-23', changes: [
+    '**Geteilte Ausgaben.** Über 👥 bei Einkäufen und Ausgaben eintragen, was du zurückbekommst (z. B. 20,00 €). Offen zählt der volle Betrag, nach „✓ erhalten“ nur noch dein Anteil.',
+    '**Ist-Stände zum 01.01.** Konten und Depot (Stückzahl) mit den echten Ständen abgleichen – im Jahreswechsel-Assistenten, per Abfrage im Januar oder jederzeit über Einstellungen → Konten.',
+    '**Jahreswechsel:** Zählerablesung schließt das alte Jahr sauber ab, offene Pauschalen und Anteile werden angezeigt, Beträge wiederkehrender Einnahmen sind anpassbar, und die App wechselt einmalig auf das neue Jahr.',
+    '**Behoben:** Übernommener Depotbestand verhinderte den Sparplan-Kauf im Januar; dasselbe Wertpapier in mehreren Depots wurde zusammengelegt; ein Sondermonat wurde als Gehalt fortgeschrieben; Startfehler beim allerersten Öffnen.',
+  ]},
   { v: '1.0.75', date: '2026-11-25', changes: [
     '**Wartungsversion.** Gleicher Funktionsumfang wie 1.0.74. Das Projekt-Repository enthält jetzt nur noch die App selbst; Beispiele im Änderungsprotokoll wurden vereinheitlicht.',
   ]},
@@ -890,7 +896,7 @@ function setSelectedYear(year) {
     allMonths2026.splice(0, allMonths2026.length, ...months);
   }
   currentMonth = year + '-' + (new Date().getMonth()+1+'').padStart(2,'0');
-  if (!months.includes(currentMonth)) currentMonth = months[0];
+  if (!months.includes(currentMonth) || Number(year) > new Date().getFullYear()) currentMonth = months[0];
   saveData();
   if (typeof buildMonthSelector === 'function') buildMonthSelector();
   renderPage();
@@ -2447,11 +2453,12 @@ function buildDepotSnapshot(prev, ny) {
     const wp = s.wertpapier || s.etf;
     const sym = wp && (wp.symbol || wp.ticker);
     if (sym && typeof s.units === 'number') {
-      if (!secs[sym]) secs[sym] = { units: 0, invested: 0,
+      const sk = sym + '|' + (s.depot || '');
+      if (!secs[sk]) secs[sk] = { units: 0, invested: 0,
         wp: { symbol: sym, name: wp.name || sym, isin: wp.isin || '', wkn: wp.wkn || '', typ: wp.typ || 'etf' },
         kategorie: s.kategorie || 'ETF', depot: s.depot || '' };
-      secs[sym].units += (+s.units || 0);
-      secs[sym].invested += sparenEinstand(s);
+      secs[sk].units += (+s.units || 0);
+      secs[sk].invested += sparenEinstand(s);
     } else {
       const key = (s.kategorie || 'Sonstiges') + '|' + (s.depot || '');
       if (!cash[key]) cash[key] = { amount: 0, kategorie: s.kategorie || 'Sonstiges', depot: s.depot || '' };
@@ -2459,6 +2466,14 @@ function buildDepotSnapshot(prev, ny) {
     }
   });
   const out = [], m = ny + '-01', d = ny + '-01-01';
+  // Verkäufe ohne (oder mit anderem) Depot dem größten Bestand desselben Papiers zurechnen
+  Object.keys(secs).forEach(sk => {
+    const x = secs[sk];
+    if (x.depot && x.units > -1e-9) return;
+    const ziel = Object.values(secs).filter(y => y !== x && y.wp.symbol === x.wp.symbol && y.depot && y.units > 0)
+      .sort((a, b) => b.units - a.units)[0];
+    if (ziel) { ziel.units += x.units; ziel.invested += x.invested; delete secs[sk]; }
+  });
   Object.values(secs).forEach(p => {
     if (Math.abs(p.units) < 1e-9) return;
     const k = kurse[p.wp.symbol];
@@ -3893,6 +3908,7 @@ function einkaeufe() {
   const total = items.reduce((s,e) => s+e.amount, 0);
   const storeVorschlaege = (typeof SUPERMAERKTE !== 'undefined' ? SUPERMAERKTE.map(s => s.name) : []).concat(allYearsValues('einkaeufe','store'));
   return `${lockBanner()}
+    ${teilOffenKarte()}
     ${datalistHtml('einkaufStoreList', storeVorschlaege)}
     <div class="card">
     <div class="card-header">
@@ -3950,7 +3966,9 @@ async function pickEinkaufKonto(id) {
 function updateEinkauf(id, field, val) {
   if (!requireUnlocked()) return;
   const e = state.einkaeufe.find(x => String(x.id) === String(id));
-  if (e) { e[field] = val; saveData(); }
+  if (!e) return;
+  if (field === 'amount' && e.anteil) { e.brutto = +val || 0; teilSync(e); saveData(); renderPage(); return; }
+  e[field] = val; saveData();
 }
 
 function deleteEinkauf(id) {
@@ -3968,6 +3986,7 @@ function ausgaben() {
   const total = items.reduce((s,a) => s+a.amount, 0);
   const catOpts = EXPENSE_CATS.map(c => `<option value="${c}">${c}</option>`).join('');
   return `${lockBanner()}
+    ${teilOffenKarte()}
     ${datalistHtml('ausgabeDescList', allYearsValues('ausgaben','desc'))}
     <div class="card">
     <div class="card-header">
@@ -4027,6 +4046,7 @@ function updateAusgabe(id, f, v) {
   if (!requireUnlocked()) return;
   const a = state.ausgaben.find(x=>String(x.id) === String(id));
   if (!a) return;
+  if (f === 'amount' && a.anteil) { a.brutto = +v || 0; teilSync(a); saveData(); renderPage(); return; }
   a[f] = v; saveData();
   if (f === 'amount' && (+v) >= 100 && !a._kontoGefragt) {
     a._kontoGefragt = true; saveData();
@@ -4045,14 +4065,167 @@ function deleteAusgabe(id) {
 // visuell (expandedRows, nicht persistiert; Standard = eingeklappt).
 const expandedRows = {};
 function posSum(o) { return (o.positionen || []).reduce((s, p) => s + (+p.amount || 0), 0); }
-function syncPosAmount(o) { if (Array.isArray(o.positionen) && o.positionen.length) o.amount = Math.round(posSum(o) * 100) / 100; }
+function syncPosAmount(o) { if (Array.isArray(o.positionen) && o.positionen.length) { o.amount = Math.round(posSum(o) * 100) / 100; teilSync(o); } }
+
+// ── GETEILTE BUCHUNGEN („Erhalten") ─────────────────────────────────────────
+// Ein Einkauf / eine Ausgabe kann mit jemandem geteilt werden: o.anteil =
+// { betrag, von, offen, am }. Dann ist o.brutto der Bon-Betrag und o.amount
+// IMMER der Betrag, der zählt (dein Anteil) – so rechnen Kontostand, Cashflow,
+// Summen und Analyse ohne Sonderfall weiter. Solange der Anteil „offen" ist,
+// zählt der volle Betrag; erst mit „erhalten" wird o.amount gekürzt.
+function teilBrutto(o) {
+  if (!o) return 0;
+  if (Array.isArray(o.positionen) && o.positionen.length) return Math.round(posSum(o) * 100) / 100;
+  return o.anteil && o.brutto != null ? (+o.brutto || 0) : (+o.amount || 0);
+}
+function teilSync(o) {
+  if (!o) return;
+  const a = o.anteil;
+  if (!a || !(+a.betrag > 0)) {
+    // Nicht (mehr) geteilt → wieder der volle Bon-Betrag
+    if (Array.isArray(o.positionen) && o.positionen.length) o.amount = Math.round(posSum(o) * 100) / 100;
+    else if (o.brutto != null) o.amount = +o.brutto || 0;
+    delete o.brutto; delete o.anteil;
+    return;
+  }
+  const brutto = Array.isArray(o.positionen) && o.positionen.length ? Math.round(posSum(o) * 100) / 100 : (o.brutto != null ? +o.brutto || 0 : +o.amount || 0);
+  a.betrag = Math.round(Math.min(+a.betrag, brutto) * 100) / 100;
+  o.brutto = brutto;
+  o.amount = Math.round((brutto - (a.offen ? 0 : a.betrag)) * 100) / 100;
+}
+function teilOffeneListe() {
+  const out = [];
+  Object.keys(state.years || {}).forEach(yr => ['einkaeufe', 'ausgaben'].forEach(coll => (state.years[yr][coll] || []).forEach(o => {
+    if (o && o.anteil && o.anteil.offen && +o.anteil.betrag > 0) out.push({ coll, o, yr });
+  })));
+  return out.sort((x, y) => (x.o.date || '').localeCompare(y.o.date || ''));
+}
+function teilLetzterName() {
+  let best = null;
+  ['einkaeufe', 'ausgaben'].forEach(coll => (state[coll] || []).forEach(o => {
+    if (o && o.anteil && o.anteil.von && (!best || (o.date || '') > (best.date || ''))) best = { date: o.date, von: o.anteil.von };
+  }));
+  return best ? best.von : '';
+}
+function teilErhalten(coll, id, yr) {
+  const anderesJahr = yr && state.years && state.years[yr] && String(yr) !== String(state.selectedYear);
+  if (anderesJahr) { if (state.years[yr].status === 'closed') { showToast(yr + ' ist abgeschlossen', 'error'); return; } }
+  else if (!requireUnlocked()) return;
+  const o = anderesJahr ? (state.years[yr][coll] || []).find(x => String(x.id) === String(id)) : findPosItem(coll, id);
+  if (!o || !o.anteil) return;
+  o.anteil.offen = false; o.anteil.am = today();
+  teilSync(o); saveData(); if (typeof updateBadges === 'function') updateBadges(); renderPage();
+  showToast(fmtEur(+o.anteil.betrag) + ' erhalten' + (o.anteil.von ? ' von ' + o.anteil.von : ''), 'info');
+  // Vorjahr geändert → Startstände des Folgejahres nachziehen
+  if (anderesJahr && state.years[String(+yr + 1)]) jwStartstandPruefung(String(+yr + 1));
+}
+// Dialog: Anteil eintragen / ändern / entfernen
+function teilDialog(coll, id) {
+  if (!requireUnlocked()) return;
+  const o = findPosItem(coll, id); if (!o) return;
+  const brutto = teilBrutto(o);
+  const a = o.anteil || {};
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(4px)';
+  overlay.innerHTML =
+    '<div style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:12px;max-width:440px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.5)">' +
+      '<div style="padding:18px 22px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px">' +
+        '<div style="font-size:26px;line-height:1">👥</div>' +
+        '<h3 style="margin:0;font-size:16px;font-weight:600">Geteilt – Anteil erhalten</h3>' +
+      '</div>' +
+      '<div style="padding:18px 22px;font-size:14px;line-height:1.5">' +
+        '<p style="margin:0 0 12px;color:var(--muted)">' + esc(o.store || o.desc || 'Buchung') + ' · Bon-Betrag <strong style="color:var(--text)">' + fmtEur(brutto) + '</strong></p>' +
+        '<label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Von wem?</label>' +
+        '<input type="text" id="teilVon" value="' + esc(a.von != null ? a.von : teilLetzterName()) + '" placeholder="z. B. Partner" style="width:100%;margin-bottom:12px"/>' +
+        '<label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Betrag, den du bekommst</label>' +
+        '<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">' +
+          '<input type="number" id="teilBetrag" step="0.01" min="0" value="' + (+a.betrag > 0 ? (+a.betrag).toFixed(2) : '') + '" style="width:120px;text-align:right"/> ' + currencySymbol() +
+          '<button class="btn btn-ghost btn-sm" id="teilHalb" type="button" title="Genau die Hälfte eintragen">½ = ' + fmtEur(Math.round(brutto * 50) / 100) + '</button>' +
+        '</div>' +
+        '<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin-bottom:6px"><input type="checkbox" id="teilOffen" ' + (a.offen || !o.anteil ? 'checked' : '') + '/> noch offen (Geld noch nicht bekommen)</label>' +
+        '<div id="teilVorschau" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--surface-2);font-size:13px"></div>' +
+      '</div>' +
+      '<div style="padding:14px 22px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">' +
+        (o.anteil ? '<button class="btn btn-ghost btn-sm" id="teilEntfernen" style="margin-right:auto">Nicht mehr geteilt</button>' : '') +
+        '<button class="btn btn-ghost btn-sm" id="teilAbbrechen">Abbrechen</button>' +
+        '<button class="btn btn-primary btn-sm" id="teilSpeichern">Speichern</button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(overlay);
+  const $ = sel => overlay.querySelector(sel);
+  const vorschau = () => {
+    const b = Math.min(Math.max(+$('#teilBetrag').value || 0, 0), brutto);
+    const offen = $('#teilOffen').checked;
+    $('#teilVorschau').innerHTML = b > 0
+      ? (offen ? 'Zählt vorerst voll mit <strong>' + fmtEur(brutto) + '</strong>. Sobald du „✓ erhalten" klickst: <strong>' + fmtEur(brutto - b) + '</strong> (dein Anteil).'
+               : 'Zählt mit <strong>' + fmtEur(brutto - b) + '</strong> (dein Anteil) – ' + fmtEur(brutto) + ' − ' + fmtEur(b) + ' erhalten.')
+      : 'Betrag eingeben oder ½ wählen.';
+  };
+  const zu = () => overlay.remove();
+  $('#teilBetrag').addEventListener('input', vorschau);
+  $('#teilOffen').addEventListener('change', vorschau);
+  $('#teilHalb').addEventListener('click', () => { $('#teilBetrag').value = (Math.round(brutto * 50) / 100).toFixed(2); vorschau(); });
+  $('#teilAbbrechen').addEventListener('click', zu);
+  overlay.addEventListener('click', ev => { if (ev.target === overlay) zu(); });
+  if ($('#teilEntfernen')) $('#teilEntfernen').addEventListener('click', () => {
+    o.anteil = null; teilSync(o); saveData(); if (typeof updateBadges === 'function') updateBadges(); zu(); renderPage();
+    showToast('Nicht mehr geteilt – zählt wieder voll', 'info');
+  });
+  $('#teilSpeichern').addEventListener('click', () => {
+    const b = Math.min(Math.max(+$('#teilBetrag').value || 0, 0), brutto);
+    if (!(b > 0)) { $('#teilBetrag').focus(); return; }
+    if (!o.anteil) o.brutto = brutto;
+    const offen = $('#teilOffen').checked;
+    o.anteil = { betrag: Math.round(b * 100) / 100, von: ($('#teilVon').value || '').trim(), offen, am: offen ? '' : (a.am || today()) };
+    teilSync(o); saveData(); if (typeof updateBadges === 'function') updateBadges(); zu(); renderPage();
+    showToast(offen ? fmtEur(b) + ' als offen vermerkt' : 'Dein Anteil: ' + fmtEur(o.amount), 'info');
+  });
+  vorschau();
+  setTimeout(() => { const f = $('#teilBetrag'); if (f) f.focus(); }, 30);
+}
+// 👥-Knopf neben dem Betrag (öffnet den Dialog)
+function teilKnopf(coll, o) {
+  const aktiv = o.anteil && +o.anteil.betrag > 0;
+  return ' <button class="btn-icon" title="' + (aktiv ? 'Geteilt – ändern' : 'Mit jemandem geteilt? Erhaltenen Betrag eintragen') + '" onclick="teilDialog(\'' + coll + '\',\'' + o.id + '\')" style="width:26px;height:26px;padding:0;font-size:13px;' + (aktiv ? 'background:var(--surface-2)' : 'opacity:.6') + '">👥</button>';
+}
+// Kleine Zeile unter dem Betrag (Status des Anteils)
+function teilInfoHtml(coll, o) {
+  const a = o.anteil;
+  if (!a || !(+a.betrag > 0)) return '';
+  const von = a.von ? ' ' + String(a.von).replace(/</g, '&lt;') : '';
+  return a.offen
+    ? '<div style="font-size:11px;margin-top:3px;white-space:nowrap"><span style="color:var(--warning,#d97706)">⏳ ' + fmtEur(+a.betrag) + von + ' offen</span> ' +
+        '<button class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" onclick="teilErhalten(\'' + coll + '\',\'' + o.id + '\')" title="Geld bekommen – Betrag kürzen">✓ erhalten</button></div>'
+    : '<div style="font-size:11px;margin-top:3px;color:var(--muted);white-space:nowrap">− ' + fmtEur(+a.betrag) + von + ' = <strong style="color:var(--text)">' + fmtEur(+o.amount || 0) + '</strong> dein Anteil</div>';
+}
+// Karte „Noch offen" (alle offenen Anteile des Jahres) für Einkäufe/Ausgaben
+function teilOffenKarte() {
+  const liste = teilOffeneListe();
+  if (!liste.length) return '';
+  const summe = liste.reduce((s, x) => s + (+x.o.anteil.betrag || 0), 0);
+  const nachName = {};
+  liste.forEach(x => { const n = x.o.anteil.von || '–'; nachName[n] = (nachName[n] || 0) + (+x.o.anteil.betrag || 0); });
+  return '<div class="card" style="margin-bottom:14px">' +
+    '<div class="card-header"><h3>⏳ Geteilt – noch offen</h3><div class="actions"><span class="badge badge-amber">' + fmtEur(summe) + '</span></div></div>' +
+    '<p style="font-size:12px;color:var(--muted);margin:0 16px 8px">' + Object.keys(nachName).map(n => (n === '–' ? 'ohne Namen' : n.replace(/</g, '&lt;')) + ': <strong>' + fmtEur(nachName[n]) + '</strong>').join(' · ') +
+      ' – zählt voll, bis du „✓ erhalten" klickst.</p>' +
+    '<div class="table-wrap"><table><tbody>' + liste.map(x => '<tr>' +
+      '<td class="muted" style="white-space:nowrap">' + (x.o.date || '') + '</td>' +
+      '<td>' + (x.coll === 'einkaeufe' ? '🛒 ' : '💸 ') + String(x.o.store || x.o.desc || '').replace(/</g, '&lt;') + '</td>' +
+      '<td class="muted">' + String(x.o.anteil.von || '').replace(/</g, '&lt;') + '</td>' +
+      '<td style="text-align:right;white-space:nowrap">' + fmtEur(+x.o.anteil.betrag) + ' von ' + fmtEur(teilBrutto(x.o)) + '</td>' +
+      '<td style="white-space:nowrap"><button class="btn btn-ghost btn-sm" onclick="teilErhalten(\'' + x.coll + '\',\'' + x.o.id + '\',\'' + x.yr + '\')">✓ erhalten</button></td>' +
+    '</tr>').join('') + '</tbody></table></div></div>';
+}
 function findPosItem(coll, id) { return (state[coll] || []).find(x => String(x.id) === String(id)); }
 function togglePos(coll, id) { expandedRows[id] = !expandedRows[id]; renderPage(); }
 function splitStart(coll, id) {
   if (!requireUnlocked()) return;
   const o = findPosItem(coll, id); if (!o) return;
   const label = (o.desc || o.store || '').trim();
-  o.positionen = [{ desc: label || 'Position 1', amount: +o.amount || 0 }];
+  o.positionen = [{ desc: label || 'Position 1', amount: teilBrutto(o) }];
   syncPosAmount(o); expandedRows[id] = true; saveData(); renderPage();
 }
 function addPosition(coll, id) {
@@ -4073,13 +4246,13 @@ function deletePosition(coll, id, idx) {
   const o = findPosItem(coll, id); if (!o || !o.positionen) return;
   o.positionen.splice(idx, 1);
   if (o.positionen.length) { syncPosAmount(o); }
-  else { o.amount = Math.round(posSum(o) * 100) / 100; delete o.positionen; expandedRows[id] = false; }
+  else { o.amount = Math.round(posSum(o) * 100) / 100; if (o.anteil) o.brutto = o.amount; delete o.positionen; expandedRows[id] = false; teilSync(o); }
   saveData(); renderPage();
 }
 function removeSplit(coll, id) {
   if (!requireUnlocked()) return;
   const o = findPosItem(coll, id); if (!o) return;
-  o.amount = Math.round(posSum(o) * 100) / 100; delete o.positionen; expandedRows[id] = false;
+  o.amount = Math.round(posSum(o) * 100) / 100; if (o.anteil) o.brutto = o.amount; delete o.positionen; expandedRows[id] = false; teilSync(o);
   saveData(); renderPage();
 }
 // Baut die Betrag-Zelle: mit Positionen -> Summe + ▸/▾ Toggle; ohne -> Eingabe + ⊞
@@ -4087,10 +4260,10 @@ function amountCellPos(coll, o, updateFn) {
   const has = Array.isArray(o.positionen) && o.positionen.length > 0;
   if (has) {
     return '<td style="white-space:nowrap"><button class="btn-icon" onclick="togglePos(\'' + coll + '\',\'' + o.id + '\')" title="Positionen ein-/ausklappen" style="width:auto;min-width:0;padding:0 6px;font-size:12px;gap:5px">' +
-      (expandedRows[o.id] ? '▾' : '▸') + ' <span style="font-weight:600">' + fmtEur(posSum(o)) + '</span> <span style="color:var(--muted);font-size:11px">(' + o.positionen.length + ')</span></button></td>';
+      (expandedRows[o.id] ? '▾' : '▸') + ' <span style="font-weight:600">' + fmtEur(posSum(o)) + '</span> <span style="color:var(--muted);font-size:11px">(' + o.positionen.length + ')</span></button>' + teilKnopf(coll, o) + teilInfoHtml(coll, o) + '</td>';
   }
-  return '<td style="white-space:nowrap"><input type="number" value="' + (+o.amount || 0).toFixed(2) + '" onchange="' + updateFn + '(\'' + o.id + '\',\'amount\',+this.value)" step="0.01" style="width:90px;text-align:right"/> ' + currencySymbol() +
-    ' <button class="btn-icon" title="In Positionen aufteilen" onclick="splitStart(\'' + coll + '\',\'' + o.id + '\')" style="width:26px;height:26px;padding:0;font-size:13px">⊞</button></td>';
+  return '<td style="white-space:nowrap"><input type="number" value="' + teilBrutto(o).toFixed(2) + '" onchange="' + updateFn + '(\'' + o.id + '\',\'amount\',+this.value)" step="0.01" style="width:90px;text-align:right"/> ' + currencySymbol() +
+    ' <button class="btn-icon" title="In Positionen aufteilen" onclick="splitStart(\'' + coll + '\',\'' + o.id + '\')" style="width:26px;height:26px;padding:0;font-size:13px">⊞</button>' + teilKnopf(coll, o) + teilInfoHtml(coll, o) + '</td>';
 }
 // Baut die aufgeklappte Positionen-Editor-Zeile (colspan über die ganze Tabelle)
 function posEditorRow(coll, o, colspan) {
@@ -4118,6 +4291,7 @@ function unmergeRow(coll, id) {
   if (!requireUnlocked()) return;
   const o = findPosItem(coll, id);
   if (!o || !Array.isArray(o.positionen) || !o.positionen.length) return;
+  if (o.anteil) { showToast('Erst „Nicht mehr geteilt" wählen (👥), dann trennen', 'info'); return; }
   const arr = state[coll]; if (!arr) return;
   const idx = arr.findIndex(x => String(x.id) === String(o.id));
   if (idx === -1) return;
@@ -4147,6 +4321,7 @@ async function mergeSelected(coll) {
   const idset = new Set(ids.map(String));
   const sel = arr.filter(x => idset.has(String(x.id)));
   if (sel.length < 2) { showToast('Auswahl nicht gefunden', 'error'); return; }
+  if (sel.some(e => e.anteil && e.anteil.offen)) { showToast('Offene geteilte Buchungen erst auf „✓ erhalten" stellen', 'info'); return; }
   const nameOf = e => (coll === 'einkaeufe' ? (e.store || '') : (e.desc || '')).trim();
   const ddmm = d => (d && d.length >= 10) ? (d.slice(8, 10) + '.' + d.slice(5, 7) + '. ') : '';
   const preview = sel.map(e => '• ' + ddmm(e.date) + (nameOf(e) || '—') + ' – ' + fmtEur(+e.amount || 0)).join('<br>');
@@ -4168,7 +4343,7 @@ async function mergeSelected(coll) {
         category: p.category || e.category, kontoId: p.kontoId || e.kontoId,
       }));
     } else {
-      positionen.push({ date: e.date || '', desc: nameOf(e) || '', amount: +e.amount || 0, category: e.category, kontoId: e.kontoId });
+      positionen.push({ date: e.date || '', desc: nameOf(e) || '', amount: teilBrutto(e), category: e.category, kontoId: e.kontoId });
     }
   });
   const mode = vals => { const m = {}; let best = null, bc = 0; vals.filter(Boolean).forEach(v => { m[v] = (m[v] || 0) + 1; if (m[v] > bc) { bc = m[v]; best = v; } }); return best; };
@@ -4177,6 +4352,9 @@ async function mergeSelected(coll) {
   const merged = { id: uid(), month: currentMonth, date: datum, kontoId: konto, positionen };
   if (coll === 'einkaeufe') merged.store = titelClean;
   else { merged.desc = titelClean; merged.category = mode(sel.map(e => e.category)) || 'Sonstige Ausgaben'; }
+  const _geteilt = sel.filter(e => e.anteil && +e.anteil.betrag > 0);
+  if (_geteilt.length) merged.anteil = { betrag: Math.round(_geteilt.reduce((s, e) => s + (+e.anteil.betrag || 0), 0) * 100) / 100,
+    von: mode(_geteilt.map(e => e.anteil.von)) || '', offen: false, am: _geteilt.map(e => e.anteil.am || '').sort().pop() || today() };
   syncPosAmount(merged);
   const firstIdx = arr.findIndex(x => String(x.id) === String(sel[0].id));
   const remaining = arr.filter(x => !idset.has(String(x.id)));
@@ -5384,6 +5562,7 @@ async function runSparenAutoEintragung() {
       const alreadyExists = (state.sparen||[]).some(s => {
         const sMonth = s.month || (s.date ? s.date.slice(0,7) : '');
         if (s.autoFromFixkostenId === f.id && sMonth === m) return true;
+        if (s.txType === 'bestand') return false;   // Übertrag aus dem Vorjahr ist kein Kauf
         // Manuelle Einträge mit gleichem Wertpapier+Monat → nicht doppeln
         if (sym && sMonth === m) {
           const sSym = (s.wertpapier?.symbol) || (s.etf?.ticker) || '';
@@ -7038,7 +7217,7 @@ function einstellungen() {
         </label>
         <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px;padding-top:14px;border-top:1px solid var(--border)">
           <strong>Konten</strong>
-          <button class="btn btn-sm btn-primary" onclick="addKonto()">+ Konto</button>
+          <button class="btn btn-sm btn-ghost" onclick="jwIstAbgleich()" title="Alle Konten und das Depot auf einmal mit den tatsächlichen Ständen zum 01.01. abgleichen">🎯 Ist-Stände zum 01.01.</button> <button class="btn btn-sm btn-primary" onclick="addKonto()">+ Konto</button>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
           Lege deine Konten an (z.B. Girokonto, Trade). Häkchen „Cashflow" = Buchungen
@@ -12605,6 +12784,34 @@ function jwStartstaendeBerechnen(ny) {
   if (!state.years[prev]) return [];
   return jwMitJahr(prev, () => getKonten(prev).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: kontoSaldo(k.id, prev + '-12') })));
 }
+function jwUeblichesGehalt(py) {
+  const werte = Object.keys(py.incomeByMonth || {}).sort().map(m => +(py.incomeByMonth[m] || {}).gehalt || 0).filter(v => v > 0).slice(-6);
+  let best = 0, n = 0;
+  werte.forEach(v => { const c = werte.filter(x => x === v).length; if (c >= n) { n = c; best = v; } });
+  return best;
+}
+// Was am Jahresende noch offen ist (Hinweis im Assistenten)
+function jwOffenePosten(prev) {
+  const py = state.years[prev] || {}, out = [];
+  (py.spesen || []).filter(t => t.erhalten === false && +t.allowance > 0).forEach(t => out.push('Reisepauschale ' + fmtEur(+t.allowance) + ' (' + (t.month || '') + ') noch nicht „erhalten"'));
+  ['einkaeufe', 'ausgaben'].forEach(c => (py[c] || []).filter(o => o.anteil && o.anteil.offen).forEach(o =>
+    out.push('Geteilt: ' + fmtEur(+o.anteil.betrag) + (o.anteil.von ? ' von ' + o.anteil.von : '') + ' für ' + (o.store || o.desc || 'Buchung') + ' offen')));
+  return out;
+}
+// Schlüssel einer Bestandsposition (Papier bzw. Bargeld-Art je Depot)
+function jwDepotKey(e) {
+  return (e.wertpapier ? e.wertpapier.symbol : 'bar:' + e.kategorie) + '|' + (e.depot || '');
+}
+// Tatsächliche Stückzahl / Betrag auf einen Bestandseintrag anwenden (Einstand bleibt)
+function jwDepotSetzen(e, wert) {
+  if (wert === null || wert === undefined || isNaN(wert) || wert < 0) return e;
+  if (e.wertpapier) {
+    if (typeof e.einstand !== 'number') e.einstand = e.amount;
+    const preis = e.units ? e.amount / e.units : (+e.price || 0);
+    e.units = Math.round(wert * 1e6) / 1e6; e.amount = jwRund(e.units * preis);
+  } else e.amount = jwRund(wert);
+  return e;
+}
 function jwPlan(ny) {
   ny = String(ny);
   const prev = String(+ny - 1);
@@ -12613,11 +12820,12 @@ function jwPlan(ny) {
   let gehalt = 0, nebenjob = 0;
   Object.keys(py.incomeByMonth || {}).sort().forEach(m => {
     const inc = py.incomeByMonth[m] || {};
-    if (+inc.gehalt) gehalt = +inc.gehalt;
     if (+inc.nebenjob && !inc.nebenjobAusAz) nebenjob = +inc.nebenjob;
   });
+  gehalt = jwUeblichesGehalt(py);
   const zByType = {};
-  (py.zaehler || []).slice().sort((a, b) => (a.date || '').localeCompare(b.date || '')).forEach(z => { zByType[z.type] = z; });
+  const zk = z => (z.date || '') + ' ' + (z.time || '');
+  (py.zaehler || []).slice().sort((a, b) => zk(a).localeCompare(zk(b))).forEach(z => { zByType[z.type] = z; });
   return {
     ny, prev, prevClosed: py.status === 'closed',
     fixkosten: (py.fixkosten || []).map(f => jwFixkostPlan(f, ny)),
@@ -12625,6 +12833,8 @@ function jwPlan(ny) {
     umb: (py.umbuchungen || []).filter(u => u.wiederkehrend).map(u => ({ src: u, uebernehmen: aktiv(u, 'endMonth'), grund: aktiv(u, 'endMonth') ? '' : 'endete ' + u.endMonth })),
     konten: jwStartstaendeBerechnen(ny).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, berechnet: k.start, ist: null })),
     depot: buildDepotSnapshot(prev, ny),
+    depotIst: {},
+    offen: jwOffenePosten(prev),
     zaehler: Object.values(zByType).map(z => ({ src: z, neu: '' })),
     gehalt, nebenjob,
     offeneAuslagen: (py.erstattungen || []).filter(e => e.status !== 'erstattet').length,
@@ -12684,6 +12894,7 @@ function jwAnwenden(plan) {
       startMonth: (p.src.startMonth && p.src.startMonth > ny + '-01') ? p.src.startMonth : ny + '-01',
       endMonth: (p.src.endMonth && p.src.endMonth >= ny + '-01') ? p.src.endMonth : '' });
     delete r._eingangNotified;
+    if (p.amount !== undefined && p.amount !== null && !isNaN(p.amount)) r.amount = jwRund(p.amount);
     return r;
   });
   yd.umbuchungen = plan.umb.filter(p => p.uebernehmen).map(p => Object.assign({}, p.src, { id: uid(), month: ny + '-01', date: ny + '-01-01',
@@ -12692,14 +12903,23 @@ function jwAnwenden(plan) {
   if (plan.opt.zaehler) {
     plan.zaehler.forEach(p => {
       const z = p.src;
-      yd.zaehler.push({ id: uid(), date: ny + '-01-01', time: '', type: z.type, value: z.value, einheit: z.einheit, einheitCustom: z.einheitCustom, note: 'Übertrag ' + prev });
-      if (String(p.neu).trim() !== '' && !isNaN(+p.neu)) {
-        yd.zaehler.push({ id: uid(), date: ny + '-01-01', time: nowTime(), type: z.type, value: +p.neu, einheit: z.einheit, einheitCustom: z.einheitCustom, note: 'Jahreswechsel' });
+      // Abgelesener Stand zum Jahreswechsel: schließt das alte Jahr ab und ist der
+      // Startwert des neuen – so zählt der Verbrauch ins richtige Jahr.
+      const abgelesen = String(p.neu).trim() !== '' && !isNaN(+p.neu);
+      const wert = abgelesen ? +p.neu : z.value;
+      const basis = { type: z.type, value: wert, einheit: z.einheit, einheitCustom: z.einheitCustom };
+      if (abgelesen && !plan.prevClosed) {
+        py.zaehler = py.zaehler || [];
+        py.zaehler.push(Object.assign({ id: uid(), date: prev + '-12-31', time: '23:59', note: 'Jahreswechsel' }, basis));
       }
+      yd.zaehler.push(Object.assign({ id: uid(), date: ny + '-01-01', time: '', note: 'Übertrag ' + prev + (abgelesen ? '' : ' (abgelesen ' + (z.date || '?') + ')') }, basis));
     });
   }
   // 4) Depot/Sparen als Bestand (neu berechnet – die Kontokorrektur ändert daran nichts)
-  if (plan.opt.depot) yd.sparen = buildDepotSnapshot(prev, ny);
+  if (plan.opt.depot) yd.sparen = buildDepotSnapshot(prev, ny)
+    .map(e => jwDepotSetzen(e, (plan.depotIst || {})[jwDepotKey(e)]))
+    .filter(e => Math.abs(e.wertpapier ? e.units : e.amount) > 1e-9);
+  if (plan.konten.some(k => k.ist !== null) && azHeute() >= ny + '-01-01') yd.istAbgleichAm = azHeute();
   // 5) Feste Einnahmen
   Object.keys(yd.incomeByMonth).forEach(m => {
     if (plan.gehalt > 0) yd.incomeByMonth[m].gehalt = jwRund(plan.gehalt);
@@ -12798,9 +13018,10 @@ async function jwPdf(yr) {
   } catch (e) { console.error('Jahres-PDF:', e); showToast('PDF konnte nicht erstellt werden', 'error'); }
 }
 // Der Assistent selbst (dynamisches Overlay, Schritte 1–3).
-function jahreswechselAssistent(ny) {
+async function jahreswechselAssistent(ny) {
   ny = String(ny);
   versLinksMigrieren();
+  await jwSparenNachtragen(String(+ny - 1));
   const plan = jwPlan(ny);
   const prev = plan.prev;
   let schritt = 1, fertig = null;
@@ -12837,7 +13058,7 @@ function jahreswechselAssistent(ny) {
     const liste = (titel, arr, typ, text) => arr.length
       ? '<div style="font-weight:600;font-size:13px;margin:16px 0 6px">' + titel + '</div><div class="table-wrap"><table><tbody>' +
         arr.map((p, i) => '<tr' + (p.uebernehmen ? '' : ' style="opacity:.55"') + '><td style="width:30px">' + cb(typ, i, p.uebernehmen) + '</td><td>' + text(p.src) + '</td>' +
-          '<td class="amount">' + fmtEur(+p.src.amount || 0) + ' / Monat</td><td style="font-size:11px;color:var(--muted)">' + (p.grund || '') + '</td></tr>').join('') +
+          (typ === 'regel' ? '<td class="amount" style="white-space:nowrap"><input type="number" step="0.01" data-jw="regelamt" data-i="' + i + '" value="' + (+(p.amount !== undefined ? p.amount : p.src.amount) || 0).toFixed(2) + '" ' + num + ' title="Betrag pro Monat in ' + ny + '"> / Monat</td>' : '<td class="amount">' + fmtEur(+p.src.amount || 0) + ' / Monat</td>') + '<td style="font-size:11px;color:var(--muted)">' + (p.grund || '') + '</td></tr>').join('') +
         '</tbody></table></div>' : '';
     return '<p style="font-size:13px;margin:0 0 10px">Diese Verträge laufen in <strong>' + prev + '</strong>. Haken = wird nach ' + ny + ' übernommen. Stimmt ein Betrag nicht mehr (z. B. Beitragserhöhung), trag den neuen Betrag ein – er gilt ab der ersten Fälligkeit in ' + ny + '.</p>' +
       (plan.fixkosten.length
@@ -12853,7 +13074,10 @@ function jahreswechselAssistent(ny) {
       '<td class="amount">' + fmtEur(k.berechnet) + '</td>' +
       '<td><input type="number" step="0.01" data-jw="ist" data-i="' + i + '" value="' + (k.ist !== null ? k.ist : '') + '" placeholder="' + k.berechnet.toFixed(2) + '" ' + num + (plan.prevClosed ? ' disabled' : '') + '></td>' +
       '<td class="amount" style="font-size:12px">' + (k.ist !== null && Math.abs(k.ist - k.berechnet) >= 0.01 ? (k.ist > k.berechnet ? '+' : '') + fmtEur(jwRund(k.ist - k.berechnet)) + ' Korrektur' : '') + '</td></tr>').join('');
-    const dRows = plan.depot.map(s => {
+    plan.depotKeys = plan.depot.map(jwDepotKey);
+    const dRows = plan.depot.map((orig, i) => {
+      const ist = plan.depotIst[plan.depotKeys[i]];
+      const s = jwDepotSetzen(Object.assign({}, orig), ist);
       const wp = s.wertpapier;
       const einstand = typeof s.einstand === 'number' ? s.einstand : s.amount;
       const gv = jwRund(s.amount - einstand);
@@ -12861,12 +13085,14 @@ function jahreswechselAssistent(ny) {
         '<td class="amount">' + (wp ? String(s.units).replace('.', ',') + ' Stk.' : '') + '</td>' +
         '<td class="amount">' + fmtEur(einstand) + '</td>' +
         '<td class="amount">' + fmtEur(s.amount) + (s.kursFehlt ? ' <span title="Kein aktueller Kurs – mit Kaufpreis bewertet">⚠</span>' : '') + '</td>' +
-        '<td class="amount" style="color:' + (gv >= 0 ? 'var(--green)' : 'var(--red)') + '">' + (wp ? (gv >= 0 ? '+' : '') + fmtEur(gv) : '') + '</td></tr>';
+        '<td class="amount" style="color:' + (gv >= 0 ? 'var(--green)' : 'var(--red)') + '">' + (wp ? (gv >= 0 ? '+' : '') + fmtEur(gv) : '') + '</td>' +
+        '<td><input type="number" step="any" min="0" data-jw="depot" data-i="' + i + '" value="' + (ist !== undefined && ist !== null ? ist : '') + '" placeholder="' + (wp ? orig.units : orig.amount.toFixed(2)) + '" ' + num + ' title="' + (wp ? 'Tatsächliche Stückzahl laut Depot' : 'Tatsächlicher Betrag') + '"></td></tr>';
     }).join('');
     const fehlt = plan.depot.filter(s => s.kursFehlt).length;
     const zRows = plan.zaehler.map((p, i) => '<tr><td>' + escapeHtml(p.src.type || '') + '</td><td class="amount">' + p.src.value + ' ' + escapeHtml(p.src.einheitCustom || p.src.einheit || '') + '</td>' +
       '<td><input type="number" step="any" data-jw="zaehler" data-i="' + i + '" value="' + escapeHtml(String(p.neu)) + '" placeholder="aktueller Stand" ' + num + '></td></tr>').join('');
-    return '<div style="font-weight:600;font-size:13px;margin-bottom:6px">Kontostände zum 31.12.' + prev + '</div>' +
+    return (plan.offen.length ? '<div style="font-size:12px;margin:0 0 12px;padding:8px 12px;border:1px solid #a86b00;border-radius:8px"><strong>Noch offen aus ' + prev + ':</strong><br>' + plan.offen.map(escapeHtml).join('<br>') + '</div>' : '') +
+      '<div style="font-weight:600;font-size:13px;margin-bottom:6px">Kontostände zum 31.12.' + prev + '</div>' +
       '<p style="font-size:12px;color:var(--muted);margin:0 0 8px">Vergleiche mit deinem Online-Banking. Weicht ein Konto ab, trag den echten Stand ein – die App bucht die Differenz als Abgleich in den Dezember ' + prev + ' und startet ' + ny + ' mit dem richtigen Wert.' +
         (plan.prevClosed ? ' <strong>' + prev + ' ist abgeschlossen</strong> – Korrekturen sind dort nicht möglich.' : '') + '</p>' +
       '<div class="table-wrap"><table><thead><tr><th>Konto</th><th style="text-align:right">Laut App</th><th>Tatsächlich</th><th></th></tr></thead><tbody>' + kRows + '</tbody></table></div>' +
@@ -12878,7 +13104,7 @@ function jahreswechselAssistent(ny) {
       (plan.depot.length
         ? '<div style="font-weight:600;font-size:13px;margin:16px 0 6px;display:flex;align-items:center;gap:10px">Depot & Sparen – Bestand für ' + ny +
             '<button class="btn btn-ghost btn-sm" data-jw-btn="kurse">🔄 Kurse aktualisieren</button></div>' +
-          '<div class="table-wrap"><table><thead><tr><th>Position</th><th style="text-align:right">Stück</th><th style="text-align:right">Eingesetzt</th><th style="text-align:right">Wert</th><th style="text-align:right">Gewinn/Verlust</th></tr></thead><tbody>' + dRows + '</tbody></table></div>' +
+          '<div class="table-wrap"><table><thead><tr><th>Position</th><th style="text-align:right">Stück</th><th style="text-align:right">Eingesetzt</th><th style="text-align:right">Wert</th><th style="text-align:right">Gewinn/Verlust</th><th>Tatsächlich (Stück / €)</th></tr></thead><tbody>' + dRows + '</tbody></table></div>' +
           (fehlt ? '<div style="font-size:11px;color:#a86b00;margin-top:4px">⚠ ' + fehlt + ' Position(en) ohne aktuellen Kurs – sie würden mit dem Kaufpreis übernommen. Bitte erst Kurse aktualisieren.</div>' : '')
         : '') +
       (plan.zaehler.length
@@ -12918,6 +13144,8 @@ function jahreswechselAssistent(ny) {
     const zahl = () => { const n = parseFloat(String(t.value).replace(',', '.')); return isNaN(n) ? null : n; };
     if (typ === 'fix') plan.fixkosten[+i].uebernehmen = t.checked;
     else if (typ === 'regel') plan.regel[+i].uebernehmen = t.checked;
+    else if (typ === 'regelamt') { const n = zahl(); if (n !== null && n >= 0) plan.regel[+i].amount = jwRund(n); return; }
+    else if (typ === 'depot') plan.depotIst[plan.depotKeys[+i]] = zahl();
     else if (typ === 'umb') plan.umb[+i].uebernehmen = t.checked;
     else if (typ === 'fixamt') { const n = zahl(); if (n !== null && n >= 0) plan.fixkosten[+i].amount = jwRund(n); }
     else if (typ === 'ist') plan.konten[+i].ist = zahl();
@@ -12954,9 +13182,104 @@ function jahreswechselAssistent(ny) {
 }
 // Beim Start: ab dem 01.01. den Jahreswechsel anbieten; besteht das Jahr schon,
 // prüfen, ob sich das Vorjahr nachträglich geändert hat (Startstände anpassen).
+async function jwSparenNachtragen(prev) {
+  const yd = state.years[prev];
+  if (!yd || yd.status === 'closed') return;
+  const orig = state.selectedYear;
+  state.selectedYear = Number(prev);
+  try { await runSparenAutoEintragung(); } catch (e) { console.error('Sparen-Nachtrag:', e); }
+  finally { state.selectedYear = orig; }
+}
+// Ist-Stände zum 01.01. setzen, auch wenn das neue Jahr schon angelegt ist:
+// Konten → Abgleich im Dezember des Vorjahres + Startstand; Depot → Bestand.
+function jwIstPlan(ny) {
+  ny = String(ny);
+  const prev = String(+ny - 1), yd = state.years[ny];
+  const berechnet = jwStartstaendeBerechnen(ny);
+  const konten = jwMitJahr(ny, () => getKonten(ny)).map(k => {
+    const b = berechnet.find(x => String(x.id) === String(k.id));
+    return { id: k.id, name: k.name, start: b ? b.start : (+k.start || 0), ausVorjahr: !!b, ist: null };
+  });
+  const depot = (yd.sparen || []).filter(e => e.txType === 'bestand').map(e => ({ id: e.id, e, ist: null }));
+  return { ny, prev, prevClosed: !state.years[prev] || state.years[prev].status === 'closed', konten, depot };
+}
+function jwIstAnwenden(plan) {
+  const yd = state.years[plan.ny];
+  plan.konten.forEach(k => {
+    const ziel = (yd.konten || []).find(x => String(x.id) === String(k.id));
+    if (!ziel) return;
+    if (k.ist !== null && !isNaN(k.ist)) {
+      if (k.ausVorjahr && !plan.prevClosed) jwKorrektur(plan.prev, k.id, k.ist);
+      ziel.start = jwRund(k.ist);
+    } else if (k.ausVorjahr) ziel.start = jwRund(k.start);
+  });
+  yd.startBalance = jwRund((yd.konten || []).reduce((s, k) => s + (+k.start || 0), 0));
+  plan.depot.forEach(d => {
+    const e = (yd.sparen || []).find(x => String(x.id) === String(d.id));
+    if (e && d.ist !== null && !isNaN(d.ist)) jwDepotSetzen(e, d.ist);
+  });
+  yd.istAbgleichAm = azHeute();
+  delete yd.startHinweisSig;
+  saveData();
+}
+function jwIstAbgleich(ny) {
+  ny = String(ny || getSelectedYear());
+  const yd = state.years[ny];
+  if (!yd) { showToast('Jahr ' + ny + ' ist noch nicht angelegt', 'error'); return; }
+  if (yd.status === 'closed') { showToast(ny + ' ist abgeschlossen', 'error'); return; }
+  getKonten(ny);
+  const plan = jwIstPlan(ny);
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  const num = 'style="width:130px;text-align:right;padding:5px 7px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text)"';
+  const kRows = plan.konten.map((k, i) => '<tr><td>' + escapeHtml(k.name || 'Konto') + '</td><td class="amount">' + fmtEur(k.start) + '</td>' +
+    '<td><input type="number" step="0.01" data-ist="konto" data-i="' + i + '" placeholder="' + k.start.toFixed(2) + '" ' + num + '></td></tr>').join('');
+  const dRows = plan.depot.map((d, i) => { const e = d.e, wp = e.wertpapier;
+    return '<tr><td>' + escapeHtml(wp ? wp.name : e.kategorie) + (e.depot ? '<div style="font-size:11px;color:var(--muted)">' + escapeHtml(e.depot) + '</div>' : '') + '</td>' +
+      '<td class="amount">' + (wp ? String(e.units).replace('.', ',') + ' Stk.' : fmtEur(e.amount)) + '</td>' +
+      '<td><input type="number" step="any" min="0" data-ist="depot" data-i="' + i + '" placeholder="' + (wp ? e.units : e.amount.toFixed(2)) + '" ' + num + '></td></tr>'; }).join('');
+  overlay.innerHTML = '<div class="modal" style="width:min(720px,96vw);max-width:720px;padding:0;max-height:92vh;display:flex;flex-direction:column">' +
+    '<div style="padding:16px 22px;border-bottom:1px solid var(--border)"><h3 style="margin:0;font-size:16px;font-weight:600">🎯 Ist-Stände zum 01.01.' + ny + '</h3>' +
+    '<div style="font-size:12px;color:var(--muted)">Nur ausfüllen, was abweicht. Konten laut Online-Banking zum 31.12., Depot laut Broker (Stückzahl).</div></div>' +
+    '<div style="padding:16px 22px;overflow:auto;flex:1"><div class="table-wrap"><table><thead><tr><th>Konto</th><th style="text-align:right">Laut App</th><th>Tatsächlich (€)</th></tr></thead><tbody>' + kRows + '</tbody></table></div>' +
+    (plan.depot.length ? '<div style="font-weight:600;font-size:13px;margin:16px 0 6px">Depot &amp; Sparen</div><div class="table-wrap"><table><thead><tr><th>Position</th><th style="text-align:right">Laut App</th><th>Tatsächlich</th></tr></thead><tbody>' + dRows + '</tbody></table></div>' : '') + '</div>' +
+    '<div style="padding:12px 22px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px">' +
+    '<button class="btn btn-ghost" data-ist-btn="zu">Abbrechen</button><button class="btn btn-primary" data-ist-btn="ok">Stände übernehmen</button></div></div>';
+  document.body.appendChild(overlay);
+  overlay.addEventListener('change', ev => {
+    const t = ev.target; if (!t.dataset || !t.dataset.ist) return;
+    const n = parseFloat(String(t.value).replace(',', '.'));
+    (t.dataset.ist === 'konto' ? plan.konten : plan.depot)[+t.dataset.i].ist = isNaN(n) ? null : n;
+  });
+  overlay.addEventListener('click', ev => {
+    const b = ev.target.closest && ev.target.closest('[data-ist-btn]');
+    if (!b) return;
+    if (b.dataset.istBtn === 'ok') { jwIstAnwenden(plan); showToast('Stände übernommen'); }
+    overlay.remove(); renderPage();
+  });
+}
 async function jwPruefung() {
   const cy = String(new Date().getFullYear()), prev = String(+cy - 1);
-  if (state.years[cy]) return jwStartstandPruefung(cy);
+  if (state.years[cy]) {
+    if (!state.config) state.config = {};
+    // Einmal pro Jahr automatisch auf das neue Jahr wechseln
+    if (state.config.jwGewechselt !== cy && state.years[prev]) {
+      state.config.jwGewechselt = cy;
+      if (String(getSelectedYear()) === prev) { setSelectedYear(cy); renderPage(); }
+      saveData();
+    }
+    const yd = state.years[cy];
+    // Im Januar die Ist-Stände abfragen, falls noch nicht geschehen
+    if (yd.startAusVorjahr && !yd.istAbgleichAm && yd.status !== 'closed' && new Date().getMonth() === 0 && state.config.istSpaeterAm !== azHeute()) {
+      await jwSparenNachtragen(prev);
+      const ok = await uiConfirm({ title: 'Ist-Stände zum 01.01.', icon: '🎯',
+        message: 'Willkommen in ' + cy + '! Jetzt Konten und Depot mit den tatsächlichen Ständen abgleichen?',
+        okLabel: 'Abgleichen', cancelLabel: 'Später' });
+      if (ok) { jwIstAbgleich(cy); return; }
+      state.config.istSpaeterAm = azHeute(); saveData();
+    }
+    return jwStartstandPruefung(cy);
+  }
   if (!state.years[prev]) return;
   if (!state.config) state.config = {};
   if (state.config.jwSpaeterAm === azHeute()) return;
@@ -12992,6 +13315,7 @@ async function jwStartstandPruefung(ny) {
   saveData(); renderPage();
 }
 window.jahreswechselAssistent = jahreswechselAssistent;
+window.jwIstAbgleich = jwIstAbgleich;
 
 // ════════════════════════════════════════════════════════════════════════════
 // ARBEITSZEIT NEBENJOB (optional aktivierbar wie PV, Menüpunkt erst nach Aktivierung)
@@ -14183,6 +14507,8 @@ window.azSchnell          = azSchnell;
 window.azSchnellDialog    = azSchnellDialog;
 window.azErinnerungTag    = azErinnerungTag;
 window.azUeberhangDialog  = azUeberhangDialog;
+window.teilDialog = teilDialog;
+window.teilErhalten = teilErhalten;
 window.azFixSetzen        = azFixSetzen;
 window.azFixAufheben      = azFixAufheben;
 window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
@@ -14275,7 +14601,6 @@ window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
       closeFinanzproduktModal();
     }
   });
-    setupEvents();
     return;
   }
 
