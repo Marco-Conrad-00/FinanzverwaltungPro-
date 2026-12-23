@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.77', date: '2026-12-23', changes: [
+    '**Wartungsversion.** Gleicher Funktionsumfang wie 1.0.76, mit neutraleren Beispieltexten.',
+  ]},
   { v: '1.0.76', date: '2026-12-23', changes: [
     '**Geteilte Ausgaben.** Über 👥 bei Einkäufen und Ausgaben eintragen, was du zurückbekommst (z. B. 20,00 €). Offen zählt der volle Betrag, nach „✓ erhalten“ nur noch dein Anteil.',
     '**Ist-Stände zum 01.01.** Konten und Depot (Stückzahl) mit den echten Ständen abgleichen – im Jahreswechsel-Assistenten, per Abfrage im Januar oder jederzeit über Einstellungen → Konten.',

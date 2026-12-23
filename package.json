@@ -1,6 +1,6 @@
 {
   "name": "finanzverwaltung-pro",
-  "version": "1.0.76",
+  "version": "1.0.77",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
