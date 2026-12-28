@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.85', date: '2026-12-28', changes: [
+    '**Behoben:** Der Haken „Ganze Position verkauft“ wird beim Verkauf jetzt angezeigt.',
+  ]},
   { v: '1.0.84', date: '2026-12-28', changes: [
     '**Neu: Verkaufserlös aufs Konto.** Beim Verkauf wählst du das Zielkonto, beim Kauf das bezahlende Konto.',
     '**Neu: „Ganze Position verkauft“** – nur den ausgezahlten Betrag eintragen.',
