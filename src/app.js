@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.82', date: '2026-12-28', changes: [
+    '**Behoben: Überlappende Schrift in den Kacheln.** Lange Namen brechen sauber um, große Beträge werden kleiner statt über den Rand zu laufen.',
+  ]},
   { v: '1.0.81', date: '2026-12-28', changes: [
     '**Neu: Seite „👥 Gemeinsam“.** Gemeinsame Konten zählen nicht zu deinem Vermögen. Einzahlungen und gemeinsame Ausgaben (mit Hinweis) buchst du dort, Überweisungen unter „Umbuchungen“. Ersetzt den Haken „Gemeinsam“ aus 1.0.80.',
     '**Behoben: Monatliche Umbuchungen** zählen beim Monats-Cashflow in jedem Monat, nicht nur im ersten.',
@@ -3336,7 +3339,7 @@ function dashboard() {
     .sort((a,b) => b.amount - a.amount).slice(0, 5);
 
   return `
-    <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
+    <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
       <div class="kpi">
         <div class="kpi-label">Einnahmen</div>
         <div class="kpi-value positive">${fmtEur(f.totalIncome)}</div>
