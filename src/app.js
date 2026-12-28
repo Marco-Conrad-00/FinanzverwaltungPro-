@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.79', date: '2026-12-28', changes: [
+    '**Behoben: „Gespart (Monat)“ im Dashboard.** Sparposten mit Zielkonto „Extern“ (z. B. ein externes Depot) zählen jetzt mit.',
+  ]},
   { v: '1.0.78', date: '2026-12-28', changes: [
     '**Behoben: Sparplan unter Fixkosten anlegen.** Bei Kategorie „Sparen" erscheinen jetzt die Spar-Details mit Wertpapiersuche. Bisher wurde alles als Bargeld-Sparen gespeichert.',
   ]},
@@ -3122,7 +3125,7 @@ function sparenMonat(month) {
   (state.fixkosten||[]).forEach(f => {
     const kat = f.category || f.cat;
     if (kat !== 'Sparen') return;
-    if (f.sparenLink && f.sparenLink.extern) return;  // extern verlässt das System
+    // Externes Sparen (z. B. externes Depot) verlässt die Konten, zählt aber als gespart.
     if (fixkostenAktivImMonat(f, month)) summe += fixkostBetrag(f, month);
   });
   return Math.round(summe * 100) / 100;
