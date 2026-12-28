@@ -281,6 +281,10 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.81', date: '2026-12-28', changes: [
+    '**Neu: Seite „👥 Gemeinsam“.** Gemeinsame Konten zählen nicht zu deinem Vermögen. Einzahlungen und gemeinsame Ausgaben (mit Hinweis) buchst du dort, Überweisungen unter „Umbuchungen“. Ersetzt den Haken „Gemeinsam“ aus 1.0.80.',
+    '**Behoben: Monatliche Umbuchungen** zählen beim Monats-Cashflow in jedem Monat, nicht nur im ersten.',
+  ]},
   { v: '1.0.80', date: '2026-12-28', changes: [
     '**Neu: Gemeinschaftskonto.** Unter Einstellungen → Konten den Haken „Gemeinsam“ setzen. Dein Saldo bleibt dein Anteil; der Anteil der zweiten Person wird dazu angezeigt, ohne in Vermögen oder Einnahmen zu zählen.',
     '**Behoben: Leeres Dashboard nach dem Start.** Der Monat passt jetzt zum gewählten Jahr.',
@@ -853,26 +857,155 @@ function sparenKumuliertBisMonat(month) {
 }
 
 // ── Gemeinschaftskonto ──────────────────────────────────────────────────────
-// Der Kontosaldo enthält nur den eigenen Anteil. Der Anteil der zweiten Person
-// wird nur angezeigt und zählt weder zum Vermögen noch zu den Einnahmen.
-function partnerStand(k, month) {
-  if (!k || !k.gemeinsam) return 0;
-  let summe = +k.partnerStart || 0;
-  const rate = +k.partnerRate || 0;
-  if (rate && k.partnerAb && month >= k.partnerAb) summe += rate * monthsBetween(k.partnerAb, month).length;
-  return Math.round(summe * 100) / 100;
+// Gemeinsames Geld liegt getrennt in state.gemeinsamKonten (außerhalb der
+// Jahresdaten) und zählt weder zum Vermögen noch zu Einnahmen/Ausgaben.
+// Überweisungen von eigenen Konten sind normale Umbuchungen mit diesem Ziel.
+function gemeinsamKonten() {
+  if (!Array.isArray(state.gemeinsamKonten)) state.gemeinsamKonten = [];
+  return state.gemeinsamKonten;
 }
-// Felder fürs neue Jahr: Stand zum Jahresende wird Startstand, Rate läuft weiter.
-function partnerUebernahme(k, prev) {
-  if (!k.gemeinsam) return {};
-  const ny = String(+prev + 1);
-  return {
-    gemeinsam: true,
-    partnerStart: partnerStand(k, prev + '-12'),
-    partnerRate: +k.partnerRate || 0,
-    partnerAb: k.partnerAb && k.partnerAb > prev + '-12' ? k.partnerAb : (k.partnerRate ? ny + '-01' : ''),
-  };
+function gemeinsamById(id) {
+  return gemeinsamKonten().find(k => String(k.id) === String(id)) || null;
 }
+// Überweisungen aus allen Jahren bis einschließlich month, Monat für Monat.
+function gemeinsamUeberweisungen(k, month) {
+  const out = [];
+  Object.keys(state.years || {}).forEach(y => {
+    (state.years[y].umbuchungen || []).forEach(u => {
+      if (String(u.nachKonto) !== String(k.id)) return;
+      const start = u.month || (u.date || '').slice(0, 7);
+      if (!start || start > month) return;
+      let monate = [start];
+      if (u.wiederkehrend) {
+        let ende = y + '-12';
+        if (month < ende) ende = month;
+        if (u.endMonth && u.endMonth < ende) ende = u.endMonth;
+        monate = ende >= start ? monthsBetween(start, ende) : [];
+      }
+      monate.forEach(m => out.push({ date: m + (u.date || '').slice(7, 10), betrag: +u.amount || 0, von: u.vonKonto, note: u.note || '', jahr: y }));
+    });
+  });
+  return out;
+}
+function gemeinsamSaldo(k, month) {
+  let s = +k.start || 0;
+  (k.buchungen || []).forEach(b => {
+    if ((b.date || '').slice(0, 7) <= month) s += (b.art === 'aus' ? -1 : 1) * (+b.betrag || 0);
+  });
+  gemeinsamUeberweisungen(k, month).forEach(u => { s += u.betrag; });
+  return Math.round(s * 100) / 100;
+}
+// Eigenes Geld, das im Monat aufs Gemeinschaftskonto ging (nur von Cashflow-Konten,
+// die übrigen Konten sind über kontoNetBis schon berücksichtigt).
+function gemeinsamAbgang(month) {
+  const cf = getCashflowKontoIds();
+  return (state.umbuchungen || [])
+    .filter(u => gemeinsamById(u.nachKonto) && cf.includes(u.vonKonto) && umbuchungAktivImMonat(u, month))
+    .reduce((s, u) => s + (+u.amount || 0), 0);
+}
+// Konten mit Haken „Gemeinsam“ aus Version 1.0.80 umziehen.
+function gemeinsamMigrieren() {
+  Object.keys(state.years || {}).forEach(y => {
+    const yd = state.years[y];
+    if (!Array.isArray(yd.konten) || !yd.konten.some(k => k.gemeinsam)) return;
+    yd.konten.filter(k => k.gemeinsam).forEach(k => {
+      if (!gemeinsamById(k.id)) gemeinsamKonten().push({ id: k.id, name: k.name,
+        start: Math.round(((+k.start || 0) + (+k.partnerStart || 0)) * 100) / 100, buchungen: [] });
+    });
+    yd.konten = yd.konten.filter(k => !k.gemeinsam);
+    yd.startBalance = Math.round(yd.konten.reduce((s, k) => s + (+k.start || 0), 0) * 100) / 100;
+  });
+}
+function gemeinsamNeu() {
+  gemeinsamKonten().push({ id: 'g_' + uid(), name: 'Gemeinschaftskonto', start: 0, buchungen: [] });
+  saveData(); renderPage();
+}
+function gemeinsamAendern(id, feld, wert) {
+  const k = gemeinsamById(id);
+  if (!k) return;
+  k[feld] = feld === 'start' ? (+wert || 0) : wert;
+  saveData(); renderPage();
+}
+async function gemeinsamLoeschen(id) {
+  const k = gemeinsamById(id);
+  if (!k) return;
+  const ok = await uiConfirm({ title: 'Gemeinsames Konto löschen', icon: '🗑', danger: true,
+    message: 'Konto „' + escapeHtml(k.name) + '" mit allen Einzahlungen und Ausgaben löschen?' });
+  if (!ok) return;
+  state.gemeinsamKonten = gemeinsamKonten().filter(x => x !== k);
+  saveData(); renderPage();
+}
+async function gemeinsamBuchungLoeschen(id, buchungId) {
+  const k = gemeinsamById(id);
+  if (!k || !await uiConfirm({ title: 'Löschen', icon: '🗑', message: 'Eintrag löschen?' })) return;
+  k.buchungen = (k.buchungen || []).filter(b => String(b.id) !== String(buchungId));
+  saveData(); renderPage();
+}
+function gemeinsamBuchen(id, art) {
+  const k = gemeinsamById(id);
+  if (!k) return;
+  const aus = art === 'aus';
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML =
+    '<div class="modal" style="max-width:420px">' +
+      '<h3 style="margin:0 0 12px">' + (aus ? '💸 Gemeinsame Ausgabe' : '➕ Einzahlung') + '</h3>' +
+      (aus ? '<div style="padding:10px 12px;margin-bottom:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:13px">' +
+        '👥 <strong>Wird vom gemeinsamen Geld bezahlt.</strong> Zählt nicht zu deinen Ausgaben.</div>' : '') +
+      '<label class="field">Datum<input type="date" id="gk_datum" value="' + today() + '"/></label>' +
+      '<label class="field">Betrag (' + currencySymbol() + ')<input type="number" step="0.01" min="0" id="gk_betrag"/></label>' +
+      '<label class="field">' + (aus ? 'Wofür?' : 'Von wem / Notiz') + '<input type="text" id="gk_text"/></label>' +
+      '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">' +
+        '<button class="btn btn-ghost" id="gk_ab">Abbrechen</button>' +
+        '<button class="btn btn-primary" id="gk_ok">Speichern</button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(overlay);
+  overlay.querySelector('#gk_ab').addEventListener('click', () => overlay.remove());
+  overlay.querySelector('#gk_ok').addEventListener('click', () => {
+    const betrag = +overlay.querySelector('#gk_betrag').value || 0;
+    const date = overlay.querySelector('#gk_datum').value;
+    if (betrag <= 0 || !date) { showToast('Bitte Datum und Betrag angeben', 'info'); return; }
+    (k.buchungen = k.buchungen || []).push({ id: uid(), date, art: aus ? 'aus' : 'ein', betrag, text: overlay.querySelector('#gk_text').value.trim() });
+    overlay.remove();
+    saveData(); renderPage();
+    showToast(aus ? 'Vom gemeinsamen Geld gebucht' : 'Einzahlung gebucht');
+  });
+  overlay.querySelector('#gk_betrag').focus();
+}
+function gemeinsam() {
+  const karten = gemeinsamKonten().map(k => {
+    const zeilen = (k.buchungen || []).map(b => ({ date: b.date, art: b.art === 'aus' ? 'Ausgabe' : 'Einzahlung',
+        text: b.text || '', wert: (b.art === 'aus' ? -1 : 1) * (+b.betrag || 0), id: b.id }))
+      .concat(gemeinsamUeberweisungen(k, currentMonth).map(u => ({ date: u.date, art: 'Überweisung',
+        text: 'Von ' + jwMitJahr(u.jahr, () => kontoName(u.von)) + (u.note ? ' · ' + u.note : ''), wert: u.betrag, id: null })))
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+      .map(z => '<tr><td>' + escapeHtml(z.date || '') + '</td><td>' + z.art + '</td><td>' + escapeHtml(z.text) + '</td>' +
+        '<td style="text-align:right;color:' + (z.wert < 0 ? 'var(--red)' : 'var(--green)') + '">' + fmtEur(z.wert) + '</td>' +
+        '<td>' + (z.id ? '<button class="btn-icon danger" onclick="gemeinsamBuchungLoeschen(\'' + k.id + '\',\'' + z.id + '\')">×</button>'
+                       : '<span title="Unter Umbuchungen ändern" style="color:var(--muted)">🔒</span>') + '</td></tr>').join('');
+    return '<div class="card mb-2">' +
+      '<div class="card-header"><input type="text" value="' + escapeHtml(k.name || '') + '" onchange="gemeinsamAendern(\'' + k.id + '\',\'name\',this.value)" style="max-width:320px;font-weight:700"/>' +
+        '<div class="actions">' +
+          '<button class="btn btn-ghost btn-sm" onclick="gemeinsamBuchen(\'' + k.id + '\',\'ein\')">+ Einzahlung</button>' +
+          '<button class="btn btn-primary btn-sm" onclick="gemeinsamBuchen(\'' + k.id + '\',\'aus\')">+ Ausgabe</button>' +
+          '<button class="btn-icon danger" onclick="gemeinsamLoeschen(\'' + k.id + '\')" title="Konto löschen">×</button>' +
+        '</div></div>' +
+      '<div style="font-size:26px;font-weight:700">' + fmtEur(gemeinsamSaldo(k, currentMonth)) + '</div>' +
+      '<div style="font-size:12px;color:var(--muted);margin:2px 0 12px">Stand ' + monthLabel(currentMonth) + ' · gemeinsames Geld, zählt nicht zu deinem Vermögen</div>' +
+      '<label class="field" style="max-width:220px">Startstand (' + currencySymbol() + ')<input type="number" step="0.01" value="' + (+k.start || 0).toFixed(2) + '" onchange="gemeinsamAendern(\'' + k.id + '\',\'start\',this.value)"/></label>' +
+      (zeilen ? '<div class="table-wrap"><table><thead><tr><th>Datum</th><th>Art</th><th>Notiz</th><th style="text-align:right">Betrag</th><th></th></tr></thead><tbody>' + zeilen + '</tbody></table></div>' : '') +
+    '</div>';
+  }).join('');
+  return '<div class="card mb-2"><div class="card-header"><h3>👥 Gemeinsame Konten</h3>' +
+    '<div class="actions"><button class="btn btn-primary btn-sm" onclick="gemeinsamNeu()">+ Gemeinsames Konto</button></div></div>' +
+    '<p style="font-size:12px;color:var(--muted);margin:0">Überweisungen von deinen Konten legst du unter „Umbuchungen“ an und wählst hier das gemeinsame Konto als Ziel.</p></div>' + karten;
+}
+window.gemeinsamNeu = gemeinsamNeu;
+window.gemeinsamAendern = gemeinsamAendern;
+window.gemeinsamLoeschen = gemeinsamLoeschen;
+window.gemeinsamBuchen = gemeinsamBuchen;
+window.gemeinsamBuchungLoeschen = gemeinsamBuchungLoeschen;
 
 function createEmptyYearData(year) {
   return {
@@ -898,6 +1031,7 @@ function createEmptyYearData(year) {
 
 const DEFAULT_DATA_RAW = {
   dataVersion: 4,
+  gemeinsamKonten: [],
   currentYear: new Date().getFullYear(),
   selectedYear: new Date().getFullYear(),
   years: { },
@@ -1420,11 +1554,12 @@ async function loadData() {
   // ── Merge into state (preserves proxy properties) ───────────────────────
   const fields = ['meta','config','customCats','trash','imports','etfKurse','transactions',
                    'years','dataVersion','currentYear','selectedYear','backupHistory','yearEditUnlocked','reminders',
-                   'versicherungen','pv','pvConfig','spesenSaetze','arbeitszeit','arbeitszeitConfig'];
+                   'versicherungen','pv','pvConfig','spesenSaetze','arbeitszeit','arbeitszeitConfig','gemeinsamKonten'];
   fields.forEach(f => { if (saved[f] !== undefined) state[f] = saved[f]; });
   if (!Array.isArray(state.reminders)) state.reminders = [];
   if (!Array.isArray(state.versicherungen)) state.versicherungen = [];
   if (!Array.isArray(state.arbeitszeit)) state.arbeitszeit = [];
+  if (!Array.isArray(state.gemeinsamKonten)) state.gemeinsamKonten = [];
 
   if (state.meta.email  === undefined) state.meta.email  = '';
   if (state.meta.paypal === undefined) state.meta.paypal = '';
@@ -1716,9 +1851,8 @@ function updateKonto(id, field, val) {
   if (!requireUnlocked()) return;
   const k = kontoById(id);
   if (!k) return;
-  if (field === 'start' || field === 'partnerStart' || field === 'partnerRate') val = +val || 0;
+  if (field === 'start') val = +val || 0;
   k[field] = val;
-  if (field === 'partnerRate' && val && !k.partnerAb) k.partnerAb = currentMonth;
   if (field === 'start') syncStartgeldAusKonten();
   saveData(); renderPage();
 }
@@ -2218,7 +2352,7 @@ function monthFinancials(month, includeVormonat = true) {
   });
 
   const totalExpenses = fixTotal + einkTotal + ausgTotal;
-  const cashflow = totalIncome + spesenSaldo + erstattungSaldo - totalExpenses;
+  const cashflow = totalIncome + spesenSaldo + erstattungSaldo - totalExpenses - gemeinsamAbgang(month);
 
   // Kumulativer Saldo: Startgeld + alle Vormonate + aktueller Cashflow
   const vormonatSaldo = includeVormonat ? getVormonatSaldo(month) : 0;
@@ -2262,10 +2396,10 @@ function kontoCashflowMonat(kontoId, month) {
     .reduce((s,f) => s + fixkostBetrag(f, month), 0);
   // Umbuchungen: Abgang bei vonKonto, Zugang bei nachKonto
   const umbAus = (state.umbuchungen||[])
-    .filter(u => u.vonKonto === kontoId && (u.month || (u.date||'').slice(0,7)) === month)
+    .filter(u => u.vonKonto === kontoId && umbuchungAktivImMonat(u, month))
     .reduce((s,u) => s + (+u.amount||0), 0);
   const umbEin = (state.umbuchungen||[])
-    .filter(u => u.nachKonto === kontoId && (u.month || (u.date||'').slice(0,7)) === month)
+    .filter(u => u.nachKonto === kontoId && umbuchungAktivImMonat(u, month))
     .reduce((s,u) => s + (+u.amount||0), 0);
 
   let cf = einn + regel + sparIn + umbEin - ausg - umbAus - fixK;
@@ -2307,7 +2441,7 @@ const NAV_DEF = [
     ['buchungen','📋 Buchungen'], ['einkaeufe','🛒 Einkäufe'], ['ausgaben','💸 Ausgaben'],
     ['einnahmen','💰 Einnahmen'], ['arbeitszeit','⏱️ Arbeitszeit'], ['spesen','✈️ Spesen & Reisen'] ] },
   { sec: 'planung', label: 'Planung', items: [
-    ['fixkosten','🔁 Fixkosten'], ['sparen','🏦 Sparen & Depot'], ['umbuchungen','🔄 Umbuchungen'],
+    ['fixkosten','🔁 Fixkosten'], ['sparen','🏦 Sparen & Depot'], ['umbuchungen','🔄 Umbuchungen'], ['gemeinsam','👥 Gemeinsam'],
     ['zaehler','⚡ Zählerstände'], ['pv','☀️ PV-Anlage'], ['finanzprodukte','📋 Finanzprodukte'],
     ['versicherungen','📄 Verträge'], ['analyse','📊 Analyse'], ['tabellen','📝 Eigene Tabellen'] ] },
   { sec: 'verwaltung', label: 'Verwaltung', items: [
@@ -2425,6 +2559,7 @@ function navigate(page) {
     spesen: ['Reisen', 'Spesen & Geschäftsreisen'],
     fixkosten: ['Planung', 'Fixkosten'],
     sparen: ['Planung', 'Sparen & Depot'],
+    gemeinsam: ['Planung', 'Gemeinsame Konten'],
     zaehler: ['Planung', 'Zählerstände'],
     pv: ['Planung', 'PV-Anlage'],
     analyse: ['Auswertung', 'Analyse'],
@@ -3142,7 +3277,7 @@ function renderPage() {
   chartInstances = {};
   // Nebenjob-Einnahmen aus der Arbeitszeit aktuell halten (alle Ansichten lesen incomeByMonth)
   try { azSyncEinnahmen(); } catch (e) { console.error('azSyncEinnahmen:', e); }
-  const pages = { dashboard, jahresuebersicht, suche, buchungen, einkaeufe, ausgaben, einnahmen, arbeitszeit, spesen, fixkosten, sparen, umbuchungen, zaehler, pv, analyse, finanzprodukte, versicherungen, tabellen, einstellungen, importPage };
+  const pages = { dashboard, jahresuebersicht, suche, buchungen, einkaeufe, ausgaben, einnahmen, arbeitszeit, spesen, fixkosten, sparen, umbuchungen, gemeinsam, zaehler, pv, analyse, finanzprodukte, versicherungen, tabellen, einstellungen, importPage };
   const fn = pages[currentPage === 'import' ? 'importPage' : currentPage];
   const banner = reminderBannerHtml();
   if (fn) el('pageContent').innerHTML = banner + fn();
@@ -3233,13 +3368,11 @@ function dashboard() {
         <div class="kpi-value ${cfM >= 0 ? 'positive' : 'negative'}">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</div>
         <div class="kpi-sub">Saldo ${fmtEur(saldo)}</div>
       </div>`; }).join('')}
-      ${getKonten().filter(k => k.gemeinsam).map(k => {
-        const meins = kontoSaldo(k.id);
-        return `<div class="kpi">
+      ${gemeinsamKonten().map(k => `<div class="kpi" style="cursor:pointer" onclick="navigate('gemeinsam')">
         <div class="kpi-label">👥 ${escapeHtml(k.name || 'Gemeinschaftskonto')}</div>
-        <div class="kpi-value neutral">${fmtEur(meins + partnerStand(k, currentMonth))}</div>
-        <div class="kpi-sub">dein Anteil ${fmtEur(meins)}</div>
-      </div>`; }).join('')}
+        <div class="kpi-value neutral">${fmtEur(gemeinsamSaldo(k, currentMonth))}</div>
+        <div class="kpi-sub">gemeinsames Geld · nicht in deinem Vermögen</div>
+      </div>`).join('')}
       <div class="kpi">
         <div class="kpi-label">💰 Gespart (Monat)</div>
         <div class="kpi-value positive">${fmtEur(sparenMonat(currentMonth))}</div>
@@ -5862,12 +5995,13 @@ function sparen() {
 }
 
 // ── PAGE: UMBUCHUNGEN ───────────────────────────────────────────────────────
-function kontoName(id) { const k = kontoById(id); return k ? k.name : '—'; }
+function kontoName(id) { const k = kontoById(id) || gemeinsamById(id); return k ? k.name : '—'; }
 
 function umbuchungen() {
   const items = [...(state.umbuchungen||[])].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
   const ks = getKonten();
   const kontoOpts = (sel) => ks.map(k => '<option value="'+k.id+'"'+(k.id===sel?' selected':'')+'>'+(k.name||'Konto')+(k.cashflow?' (Cashflow)':' (Reserve)')+'</option>').join('');
+  const zielOpts = (sel) => kontoOpts(sel) + gemeinsamKonten().map(k => '<option value="'+k.id+'"'+(k.id===sel?' selected':'')+'>👥 '+escapeHtml(k.name||'Gemeinsam')+' (gemeinsam)</option>').join('');
   const total = items.reduce((s,u)=>s+(+u.amount||0),0);
   const rows = items.map(u => {
     // Wiederkehrende Umbuchungen mit abgelaufenem Enddatum werden ausgegraut –
@@ -5880,7 +6014,8 @@ function umbuchungen() {
           (abgelaufen ? ' · beendet' : '') + '</div>' : '') + '</td>' +
       '<td><select onchange="updateUmbuchung(\''+u.id+'\',\'vonKonto\',this.value)" '+lockAttr()+'>'+kontoOpts(u.vonKonto)+'</select></td>' +
       '<td style="text-align:center;color:var(--muted)">→</td>' +
-      '<td><select onchange="updateUmbuchung(\''+u.id+'\',\'nachKonto\',this.value)" '+lockAttr()+'>'+kontoOpts(u.nachKonto)+'</select></td>' +
+      '<td><select onchange="updateUmbuchung(\''+u.id+'\',\'nachKonto\',this.value)" '+lockAttr()+'>'+zielOpts(u.nachKonto)+'</select>' +
+        (gemeinsamById(u.nachKonto) ? '<div style="font-size:10px;color:var(--muted);margin-top:2px">👥 wird gemeinsames Geld</div>' : '') + '</td>' +
       '<td><input type="text" value="'+(u.note||'').replace(/"/g,'&quot;')+'" onchange="updateUmbuchung(\''+u.id+'\',\'note\',this.value)" placeholder="Notiz…"/></td>' +
       '<td style="white-space:nowrap"><input type="number" value="'+(+u.amount||0).toFixed(2)+'" step="0.01" onchange="updateUmbuchung(\''+u.id+'\',\'amount\',+this.value)" style="width:100px;text-align:right"/> '+currencySymbol()+'</td>' +
       '<td style="white-space:nowrap">' +
@@ -7350,24 +7485,13 @@ function einstellungen() {
             <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap;cursor:pointer">
               <input type="checkbox" ${k.cashflow?'checked':''} onchange="updateKonto('${k.id}','cashflow',this.checked)" /> Cashflow
             </label>
-            <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap;cursor:pointer" title="Konto mit einer zweiten Person. Startwert und Saldo sind nur dein Anteil.">
-              <input type="checkbox" ${k.gemeinsam?'checked':''} onchange="updateKonto('${k.id}','gemeinsam',this.checked)" /> Gemeinsam
-            </label>
             <span style="font-size:12px;color:var(--muted);white-space:nowrap">Saldo: ${fmtEur(kontoSaldo(k.id))}</span>
             <button class="btn-icon" onclick="setKontoIstStand('${k.id}')" title="Aktuellen Kontostand setzen – legt eine Korrektur-Buchung an, damit der Saldo deinem echten Stand entspricht" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🎯 Stand setzen</button>
             <button class="btn-icon" onclick="zeigeSaldoDiagnose('${k.id}')" title="Zeigt, woraus sich der Saldo zusammensetzt" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🔍 Diagnose</button>
             <button class="btn-icon" onclick="resetKontoKorrekturen('${k.id}')" title="Entfernt alle alten Kontostand-Korrekturen dieses Kontos (danach neu „Stand setzen“)" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🧹 Korrekturen</button>
             ${getKonten().length>1 ? `<button class="btn-icon danger" onclick="deleteKonto('${k.id}')" title="${deletePinIsSet()?'Konto löschen (PIN erforderlich)':'Konto löschen'}">${deletePinIsSet()?'🔒':'×'}</button>` : ''}
           </div>
-          ${k.gemeinsam ? `<div style="display:flex;gap:8px;align-items:center;margin:0 0 14px 12px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
-            <span>👥 Anteil der zweiten Person – Stand</span>
-            <input type="number" step="0.01" value="${(+k.partnerStart||0).toFixed(2)}" onchange="updateKonto('${k.id}','partnerStart',this.value)" style="width:100px;text-align:right" />
-            <span>plus monatlich</span>
-            <input type="number" step="0.01" value="${(+k.partnerRate||0).toFixed(2)}" onchange="updateKonto('${k.id}','partnerRate',this.value)" style="width:90px;text-align:right" />
-            <span>ab</span>
-            <input type="month" value="${k.partnerAb||''}" onchange="updateKonto('${k.id}','partnerAb',this.value)" style="width:150px" />
-            <span>Gesamt auf dem Konto: <strong>${fmtEur(kontoSaldo(k.id) + partnerStand(k, currentMonth))}</strong> · dein Anteil ${fmtEur(kontoSaldo(k.id))}</span>
-          </div>` : ''}`).join('')}
+`).join('')}
         <div style="margin-top:14px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span style="font-size:16px">${deletePinIsSet()?'🔒':'🔓'}</span>
@@ -12916,7 +13040,7 @@ function jwFixkostBetraege(p) {
 function jwStartstaendeBerechnen(ny) {
   const prev = String(+ny - 1);
   if (!state.years[prev]) return [];
-  return jwMitJahr(prev, () => getKonten(prev).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: kontoSaldo(k.id, prev + '-12'), ...partnerUebernahme(k, prev) })));
+  return jwMitJahr(prev, () => getKonten(prev).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: kontoSaldo(k.id, prev + '-12') })));
 }
 function jwUeblichesGehalt(py) {
   const werte = Object.keys(py.incomeByMonth || {}).sort().map(m => +(py.incomeByMonth[m] || {}).gehalt || 0).filter(v => v > 0).slice(-6);
@@ -13000,7 +13124,7 @@ function jwAnwenden(plan) {
   if (plan.opt.konten) {
     const ks = jwStartstaendeBerechnen(ny);
     if (ks.length) {
-      yd.konten = ks.map(k => ({ ...k, start: +k.start || 0 }));
+      yd.konten = ks.map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: +k.start || 0 }));
       yd.startBalance = jwRund(ks.reduce((s, k) => s + (+k.start || 0), 0));
       yd.startAusVorjahr = true;
       if (state.config && state.config.incomeKonten && state.config.incomeKonten[prev]) {
@@ -14651,6 +14775,7 @@ window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
   await loadData();
   try { versLinksMigrieren(); } catch (e) { console.error('versLinksMigrieren:', e); }
   try { vtMigrieren(); } catch (e) { console.error('vtMigrieren:', e); }
+  try { gemeinsamMigrieren(); } catch (e) { console.error('gemeinsamMigrieren:', e); }
   // Apply selected year's months to allMonths2026
   const yr = getSelectedYear();
   const newMonths = monthsBetween(yr + '-01', yr + '-12');
@@ -14743,7 +14868,7 @@ window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
     showTermsModal(() => {});
   }
   // Apply saved startPage from settings
-  const validPages = ['dashboard','jahresuebersicht','buchungen','einkaeufe','ausgaben','einnahmen','arbeitszeit','spesen','fixkosten','sparen','zaehler','pv','analyse','finanzprodukte','versicherungen','tabellen','einstellungen'];
+  const validPages = ['gemeinsam','dashboard','jahresuebersicht','buchungen','einkaeufe','ausgaben','einnahmen','arbeitszeit','spesen','fixkosten','sparen','zaehler','pv','analyse','finanzprodukte','versicherungen','tabellen','einstellungen'];
   const savedStart = state.config?.startPage;
   const startPage = (savedStart && validPages.includes(savedStart)) ? savedStart : 'dashboard';
   navigate(startPage);
