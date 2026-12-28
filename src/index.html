@@ -425,7 +425,7 @@
         <input type="text" id="fk_name" placeholder="z.B. Miete, Spotify…" />
       </label>
       <label class="field">Kategorie
-        <select id="fk_cat">
+        <select id="fk_cat" onchange="onFkCatChange()">
           <option value="Wohnen">Wohnen</option>
           <option value="Versicherung">Versicherung</option>
           <option value="Abo">Abo</option>

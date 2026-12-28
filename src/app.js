@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.78', date: '2026-12-28', changes: [
+    '**Behoben: Sparplan unter Fixkosten anlegen.** Bei Kategorie „Sparen" erscheinen jetzt die Spar-Details mit Wertpapiersuche. Bisher wurde alles als Bargeld-Sparen gespeichert.',
+  ]},
   { v: '1.0.77', date: '2026-12-23', changes: [
     '**Wartungsversion.** Gleicher Funktionsumfang wie 1.0.76, mit neutraleren Beispieltexten.',
   ]},
@@ -5484,6 +5487,7 @@ function openFixkostenModal() {
     fkk.innerHTML = ks.map(k => '<option value="' + k.id + '">' + (k.name||'Konto') + (k.cashflow?' (Cashflow)':' (Reserve)') + '</option>').join('');
     fkk.value = defaultKontoId();
   }
+  resetFkSparFelder();
   modal.classList.remove('hidden');
   setTimeout(() => { const n = document.getElementById('fk_name'); if(n) n.focus(); }, 100);
 }
@@ -5491,6 +5495,59 @@ function openFixkostenModal() {
 function closeFixkostenModal() {
   const modal = document.getElementById('fixkostenModal');
   if (modal) modal.classList.add('hidden');
+}
+
+// Spar-Details im Fixkosten-Formular: nur bei Kategorie „Sparen", Wertpapier-Felder
+// nur bei ETF/Fonds/Aktie/Krypto, Zielkonto nur beim Bargeld-Sparen.
+function onFkCatChange() {
+  const sparen = document.getElementById('fk_cat').value === 'Sparen';
+  document.getElementById('fk_sparen_section').classList.toggle('hidden', !sparen);
+  onFkSparTypChange();
+}
+function onFkSparTypChange() {
+  const wp = document.getElementById('fk_spar_typ').value !== 'bargeld';
+  ['fk_wp_wrap', 'fk_wp_name_wrap', 'fk_wp_symbol_wrap', 'fk_wp_isin_wrap']
+    .forEach(id => document.getElementById(id).classList.toggle('hidden', !wp));
+  document.getElementById('fk_spar_zielkonto').closest('label').classList.toggle('hidden', wp);
+}
+function resetFkSparFelder() {
+  document.getElementById('fk_spar_typ').value = 'bargeld';
+  document.getElementById('fk_spar_source').value = 'cashflow';
+  ['fk_wp_search', 'fk_wp_name', 'fk_wp_symbol', 'fk_wp_isin'].forEach(id => { document.getElementById(id).value = ''; });
+  const res = document.getElementById('fk_wp_results');
+  res.innerHTML = ''; res.style.display = 'none';
+  onFkCatChange();
+}
+let _fkWpDebounce = null;
+function onFkWpSearch(query) {
+  clearTimeout(_fkWpDebounce);
+  const box = document.getElementById('fk_wp_results');
+  if (!query) { box.innerHTML = ''; box.style.display = 'none'; return; }
+  _fkWpDebounce = setTimeout(() => searchWertpapier(query, results => {
+    box.style.display = 'block';
+    box.innerHTML = results.length ? '' : '<div style="padding:12px;text-align:center;color:var(--muted);font-size:12px">Keine Treffer.</div>';
+    results.forEach(r => {
+      const name = r.longname || r.shortname || r.symbol || '';
+      const z = document.createElement('div');
+      z.style.cssText = 'padding:9px 14px;border-bottom:1px solid var(--border);cursor:pointer';
+      z.innerHTML = '<div style="font-size:13px;font-weight:600">' + escapeHtml(name) + '</div>' +
+        '<div style="font-size:11px;color:var(--muted);font-family:monospace">' + escapeHtml(r.symbol || '') + (r.isin ? ' · ' + escapeHtml(r.isin) : '') + '</div>';
+      z.addEventListener('click', () => fkWertpapierWaehlen(r, name));
+      box.appendChild(z);
+    });
+  }), 200);
+}
+function fkWertpapierWaehlen(r, name) {
+  const local = WERTPAPIER_DB.find(w => w.symbol === r.symbol);
+  document.getElementById('fk_wp_search').value = name;
+  document.getElementById('fk_wp_name').value = name;
+  document.getElementById('fk_wp_symbol').value = r.symbol || '';
+  document.getElementById('fk_wp_isin').value = (local && local.isin) || r.isin || '';
+  const typ = (local && local.typ) || { EQUITY: 'aktie', ETF: 'etf', MUTUALFUND: 'fonds', CRYPTOCURRENCY: 'krypto' }[r.quoteType];
+  if (typ) document.getElementById('fk_spar_typ').value = typ;
+  document.getElementById('fk_wp_results').style.display = 'none';
+  const n = document.getElementById('fk_name');
+  if (!n.value.trim()) n.value = 'Sparplan ' + name;
 }
 
 async function saveFixkostenModal() {
@@ -5517,8 +5574,9 @@ async function saveFixkostenModal() {
     const sparTyp = document.getElementById('fk_spar_typ')?.value || 'bargeld';
     const source  = document.getElementById('fk_spar_source')?.value || 'cashflow';
     const zielRaw = document.getElementById('fk_spar_zielkonto')?.value || '';
-    const extern  = zielRaw === '__extern__';
-    f.sparenLink = { sparTyp, source, zielkonto: extern ? '' : zielRaw, extern };
+    const extern  = sparTyp === 'bargeld' && zielRaw === '__extern__';
+    // Wertpapiere haben kein Zielkonto – sie landen im Depot
+    f.sparenLink = { sparTyp, source, zielkonto: (sparTyp === 'bargeld' && !extern) ? zielRaw : '', extern };
     if (sparTyp !== 'bargeld') {
       const sym = document.getElementById('fk_wp_symbol')?.value?.trim() || '';
       const wpName = document.getElementById('fk_wp_name')?.value?.trim() || '';
@@ -12153,6 +12211,9 @@ window.setFixkostenFilter   = setFixkostenFilter;
 window.openFixkostenModal   = openFixkostenModal;
 window.closeFixkostenModal  = closeFixkostenModal;
 window.saveFixkostenModal   = saveFixkostenModal;
+window.onFkCatChange        = onFkCatChange;
+window.onFkSparTypChange    = onFkSparTypChange;
+window.onFkWpSearch         = onFkWpSearch;
 window.updateFixk        = updateFixk;
 window.linkSparplanDepot = linkSparplanDepot;
 window.deleteFixk        = deleteFixk;
