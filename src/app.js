@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.83', date: '2026-12-28', changes: [
+    '**Neu: Dashboard anpassen.** Kacheln und Blöcke per Ziehen verschieben oder ausblenden („⚙ Anpassen“).',
+    '**Neu: Kacheln** „Noch verfügbar“, „Nächste Abbuchungen“, „Vermögen gesamt“ und „Offen“.',
+    '**Neu: Kacheln anklickbar** – ein Klick öffnet die passende Seite.',
+  ]},
   { v: '1.0.82', date: '2026-12-28', changes: [
     '**Behoben: Überlappende Schrift in den Kacheln.** Lange Namen brechen sauber um, große Beträge werden kleiner statt über den Rand zu laufen.',
   ]},
@@ -2546,6 +2551,7 @@ function navOrderCard() {
 // ── NAVIGATION ────────────────────────────────────────────────────────────
 function navigate(page) {
   currentPage = page;
+  dashBearbeiten = false;
   // Update active nav item by matching onclick content
   document.querySelectorAll('.nav-item').forEach(b => {
     const oc = b.getAttribute('onclick') || '';
@@ -3295,7 +3301,7 @@ function afterRender() {
   if (cv && av) cv.textContent = av.textContent;
   if (cv2 && av) cv2.textContent = av.textContent;
 
-  if (currentPage === 'dashboard') renderCharts();
+  if (currentPage === 'dashboard') { dashAnwenden(); renderCharts(); }
   if (currentPage === 'zaehler') renderZaehlerCharts();
   if (currentPage === 'pv') renderPvCharts();
   if (currentPage === 'jahresuebersicht') renderJahresCharts();
@@ -3316,6 +3322,178 @@ function sparenMonat(month) {
   });
   return Math.round(summe * 100) / 100;
 }
+
+// ── DASHBOARD: ZUSATZ-KACHELN ────────────────────────────────────────────
+// Was bleibt im Monat übrig? Gehalt/Nebenjob zählen hier auch, wenn sie noch erwartet werden.
+function dashVerfuegbar(month) {
+  const f = monthFinancials(month, false);
+  const erwartet = (+f.inc.gehalt || 0) + (+f.inc.nebenjob || 0)
+    - (incomeReceived(month, 'gehalt') ? (+f.inc.gehalt || 0) : 0)
+    - (incomeReceived(month, 'nebenjob') ? (+f.inc.nebenjob || 0) : 0);
+  return Math.round((f.totalIncome + erwartet - f.totalExpenses - gemeinsamAbgang(month)) * 100) / 100;
+}
+// Fixkosten, die in den nächsten `tage` Tagen ab `ab` (YYYY-MM-DD) fällig werden.
+function dashAbbuchungen(ab, tage) {
+  const out = [];
+  const start = new Date(ab + 'T12:00:00');
+  for (let i = 0; i < tage; i++) {
+    const d = new Date(start.getTime() + i * 86400000);
+    const iso = d.toISOString().slice(0, 10);
+    const m = iso.slice(0, 7);
+    const letzter = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+    (((state.years || {})[iso.slice(0, 4)] || {}).fixkosten || []).forEach(f => {
+      if (!fixkostenAktivImMonat(f, m) || Math.min(+f.day || 1, letzter) !== d.getDate()) return;
+      out.push({ datum: iso, name: f.name || '–', betrag: fixkostBetrag(f, m), konto: kontoName(f.kontoId || defaultKontoId()) });
+    });
+  }
+  return out;
+}
+// Konten + Wertpapiere (aktueller Kurs, sonst Einstand) + Finanzprodukte (letzter Stand).
+function dashVermoegen(month) {
+  const vor = (() => { const [y, m] = month.split('-').map(Number); return m > 1 ? y + '-' + String(m - 1).padStart(2, '0') : null; })();
+  let konten = 0, kontenVor = 0;
+  getKonten().forEach(k => {
+    konten += kontoSaldo(k.id, month);
+    kontenVor += vor ? kontoSaldo(k.id, vor) : (+k.start || 0);
+  });
+  const papiere = {};
+  (state.sparen || []).forEach(s => {
+    const wp = s.wertpapier || s.etf;
+    const sym = wp && (wp.symbol || wp.ticker);
+    if (!sym || typeof s.units !== 'number') return;
+    const p = papiere[sym] = papiere[sym] || { units: 0, einstand: 0 };
+    p.units += s.units;
+    p.einstand += sparenEinstand(s);
+  });
+  let depot = 0;
+  Object.keys(papiere).forEach(sym => {
+    const k = (state.etfKurse || {})[sym];
+    depot += (k && k.kurs) ? papiere[sym].units * kursEUR(k) : papiere[sym].einstand;
+  });
+  const neu = {};
+  (state.finanzprodukte || []).forEach(fp => {
+    if (!neu[fp.name] || fp.jahr > neu[fp.name].jahr) neu[fp.name] = fp;
+  });
+  const produkte = Object.values(neu).reduce((s, fp) => s + fpKennzahlen(fp).wert, 0);
+  const r = n => Math.round(n * 100) / 100;
+  return { gesamt: r(konten + depot + produkte), konten: r(konten), depot: r(depot), produkte: r(produkte), diff: r(konten - kontenVor) };
+}
+// Noch nicht als erhalten markiertes Geld bis einschließlich month.
+function dashOffen(month) {
+  const o = { summe: 0, einkommen: 0, reisen: 0, auslagen: 0 };
+  Object.keys(state.incomeByMonth || {}).forEach(m => {
+    if (m > month) return;
+    ['gehalt', 'nebenjob'].forEach(feld => {
+      const v = +state.incomeByMonth[m][feld] || 0;
+      if (v > 0 && !incomeReceived(m, feld)) { o.einkommen++; o.summe += v; }
+    });
+  });
+  (state.spesen || []).forEach(s => {
+    const v = +s.allowance || 0;
+    if (v > 0 && (s.month || '') <= month && !speseReceived(s)) { o.reisen++; o.summe += v; }
+  });
+  (state.erstattungen || []).forEach(e => {
+    const v = +e.amount || 0;
+    if (v > 0 && e.status !== 'erstattet' && (e.date || '').slice(0, 7) <= month) { o.auslagen++; o.summe += v; }
+  });
+  o.summe = Math.round(o.summe * 100) / 100;
+  return o;
+}
+function dashZusatzKacheln() {
+  const rest = dashVerfuegbar(currentMonth);
+  const ab = currentMonth === thisMonth() ? today() : currentMonth + '-01';
+  const faellig = dashAbbuchungen(ab, 7);
+  const summeF = faellig.reduce((s, x) => s + x.betrag, 0);
+  const v = dashVermoegen(currentMonth);
+  const o = dashOffen(currentMonth);
+  const teile = [o.einkommen && o.einkommen + '× Gehalt/Nebenjob', o.reisen && o.reisen + '× Spesen', o.auslagen && o.auslagen + '× Auslagen'].filter(Boolean);
+  return `<div class="kpi" data-kachel="verfuegbar" data-ziel="buchungen">
+        <div class="kpi-label">Noch verfügbar</div>
+        <div class="kpi-value ${rest >= 0 ? 'positive' : 'negative'}">${fmtEur(rest)}</div>
+        <div class="kpi-sub">${monthLabel(currentMonth)} · nach Fixkosten, Sparen und Ausgaben, inkl. erwartetem Gehalt</div>
+      </div>
+      <div class="kpi" data-kachel="abbuchungen" data-ziel="fixkosten">
+        <div class="kpi-label">Nächste Abbuchungen</div>
+        <div class="kpi-value neutral">${fmtEur(summeF)}</div>
+        <div class="kpi-sub">${faellig.length ? faellig.slice(0, 4).map(x => x.datum.slice(8) + '.' + x.datum.slice(5, 7) + '. ' + escapeHtml(x.name) + ' · ' + fmtEur(x.betrag) + ' · ' + escapeHtml(x.konto)).join('<br>') + (faellig.length > 4 ? '<br>+ ' + (faellig.length - 4) + ' weitere' : '') : 'Nichts in den nächsten 7 Tagen'}</div>
+      </div>
+      <div class="kpi" data-kachel="vermoegen" data-ziel="sparen">
+        <div class="kpi-label">Vermögen gesamt</div>
+        <div class="kpi-value neutral">${fmtEur(v.gesamt)}</div>
+        <div class="kpi-sub">Konten ${fmtEur(v.konten)}<br>Depot ${fmtEur(v.depot)}<br>Finanzprodukte ${fmtEur(v.produkte)}<br>Konten seit Vormonat ${(v.diff >= 0 ? '+' : '') + fmtEur(v.diff)}</div>
+      </div>
+      <div class="kpi" data-kachel="offen" data-ziel="${o.reisen || o.auslagen ? 'spesen' : 'einnahmen'}">
+        <div class="kpi-label">Offen</div>
+        <div class="kpi-value neutral">${fmtEur(o.summe)}</div>
+        <div class="kpi-sub">${teile.length ? teile.join(' · ') + ' noch nicht erhalten' : 'Alles erhalten'}</div>
+      </div>`;
+}
+
+// ── DASHBOARD: ANORDNEN UND AUSBLENDEN ───────────────────────────────────
+let dashBearbeiten = false;
+function dashLayout() {
+  if (!state.config) state.config = {};
+  const l = state.config.dashLayout = state.config.dashLayout || {};
+  l.kacheln = l.kacheln || []; l.bloecke = l.bloecke || []; l.aus = l.aus || [];
+  return l;
+}
+// Gespeicherte Reihenfolge zuerst, unbekannte (neue) Elemente in Standardfolge dahinter.
+function dashSortiert(vorhanden, gespeichert) {
+  return gespeichert.filter(k => vorhanden.includes(k)).concat(vorhanden.filter(k => !gespeichert.includes(k)));
+}
+function dashAnpassenUmschalten() { dashBearbeiten = !dashBearbeiten; renderPage(); }
+function dashZuruecksetzen() { state.config.dashLayout = null; saveData(); renderPage(); }
+function dashAnwenden() {
+  const l = dashLayout();
+  [['.dash-kacheln', 'data-kachel', 'kacheln'], ['.dash-bloecke', 'data-block', 'bloecke']].forEach(([sel, attr, liste]) => {
+    const box = document.querySelector(sel);
+    if (!box) return;
+    const elemente = [...box.children].filter(e => e.hasAttribute(attr));
+    const map = new Map(elemente.map(e => [e.getAttribute(attr), e]));
+    dashSortiert([...map.keys()], l[liste]).forEach(k => box.appendChild(map.get(k)));
+    elemente.forEach(e => {
+      const key = e.getAttribute(attr);
+      const aus = l.aus.includes(key);
+      if (!dashBearbeiten) {
+        if (aus) e.style.display = 'none';
+        const ziel = e.getAttribute('data-ziel');
+        if (ziel) { e.style.cursor = 'pointer'; e.addEventListener('click', () => navigate(ziel)); }
+        return;
+      }
+      e.draggable = true;
+      e.classList.add('dash-edit');
+      if (aus) e.classList.add('dash-aus');
+      const knopf = document.createElement('button');
+      knopf.type = 'button';
+      knopf.className = 'dash-auge';
+      knopf.textContent = aus ? '＋ Einblenden' : '✕ Ausblenden';
+      knopf.addEventListener('click', () => {
+        l.aus = aus ? l.aus.filter(k => k !== key) : l.aus.concat(key);
+        saveData(); renderPage();
+      });
+      e.appendChild(knopf);
+      e.addEventListener('dragstart', ev => { e.classList.add('dash-zieht'); ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', key); });
+      e.addEventListener('dragover', ev => {
+        const gezogen = box.querySelector('.dash-zieht');
+        if (!gezogen) return;
+        ev.preventDefault();
+        if (gezogen === e) return;
+        const alle = [...box.children];
+        box.insertBefore(gezogen, alle.indexOf(gezogen) < alle.indexOf(e) ? e.nextSibling : e);
+      });
+      e.addEventListener('drop', ev => ev.preventDefault());
+      e.addEventListener('dragend', () => {
+        e.classList.remove('dash-zieht');
+        const jetzt = [...box.children].map(x => x.getAttribute(attr)).filter(Boolean);
+        // Elemente, die es gerade nicht gibt (z. B. Konten eines anderen Jahres), behalten.
+        l[liste] = jetzt.concat(l[liste].filter(k => !jetzt.includes(k)));
+        saveData(); renderPage();
+      });
+    });
+  });
+}
+window.dashAnpassenUmschalten = dashAnpassenUmschalten;
+window.dashZuruecksetzen = dashZuruecksetzen;
 
 function dashboard() {
   const f = monthFinancials(currentMonth);
@@ -3339,25 +3517,29 @@ function dashboard() {
     .sort((a,b) => b.amount - a.amount).slice(0, 5);
 
   return `
-    <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
-      <div class="kpi">
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:8px;align-items:center">
+      ${dashBearbeiten ? '<span style="font-size:12px;color:var(--muted);margin-right:auto">Ziehen zum Verschieben, ✕ zum Ausblenden.</span><button class="btn btn-ghost btn-sm" onclick="dashZuruecksetzen()">Zurücksetzen</button>' : ''}
+      <button class="btn ${dashBearbeiten ? 'btn-primary' : 'btn-ghost'} btn-sm" onclick="dashAnpassenUmschalten()">${dashBearbeiten ? '✓ Fertig' : '⚙ Anpassen'}</button>
+    </div>
+    <div class="kpi-grid dash-kacheln" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
+      <div class="kpi" data-kachel="einnahmen" data-ziel="einnahmen">
         <div class="kpi-label">Einnahmen</div>
         <div class="kpi-value positive">${fmtEur(f.totalIncome)}</div>
         <div class="kpi-sub">Gehalt ${fmtEur(f.inc.gehalt)} + NJ ${fmtEur(f.inc.nebenjob)}</div>
         ${trendIcon(f.totalIncome, prev.totalIncome)}
       </div>
-      <div class="kpi">
+      <div class="kpi" data-kachel="fixkosten" data-ziel="fixkosten">
         <div class="kpi-label">Fixkosten</div>
         <div class="kpi-value neutral">${fmtEur(f.fixTotal)}</div>
         <div class="kpi-sub">${fixItems.length} Posten</div>
       </div>
-      <div class="kpi">
+      <div class="kpi" data-kachel="einkaeufe" data-ziel="einkaeufe">
         <div class="kpi-label">Einkäufe</div>
         <div class="kpi-value neutral">${fmtEur(f.einkTotal)}</div>
         <div class="kpi-sub">${state.einkaeufe.filter(e=>e.month===currentMonth).length} Buchungen</div>
         ${trendIcon(f.einkTotal, prev.einkTotal)}
       </div>
-      <div class="kpi">
+      <div class="kpi" data-kachel="ausgaben" data-ziel="ausgaben">
         <div class="kpi-label">Ausgaben</div>
         <div class="kpi-value ${f.ausgTotal > 800 ? 'negative' : 'neutral'}">${fmtEur(f.ausgTotal)}</div>
         <div class="kpi-sub">${state.ausgaben.filter(a=>a.month===currentMonth && !a._korrektur).length} Buchungen</div>
@@ -3366,23 +3548,25 @@ function dashboard() {
       ${getKonten().filter(k => k.cashflow).map(k => {
         const cfM = kontoCashflowMonat(k.id, currentMonth);
         const saldo = kontoSaldo(k.id);
-        return `<div class="kpi">
+        return `<div class="kpi" data-kachel="konto:${k.id}" data-ziel="buchungen">
         <div class="kpi-label">Cashflow · ${k.name}</div>
         <div class="kpi-value ${cfM >= 0 ? 'positive' : 'negative'}">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</div>
         <div class="kpi-sub">Saldo ${fmtEur(saldo)}</div>
       </div>`; }).join('')}
-      ${gemeinsamKonten().map(k => `<div class="kpi" style="cursor:pointer" onclick="navigate('gemeinsam')">
+      ${gemeinsamKonten().map(k => `<div class="kpi" data-kachel="gemeinsam:${k.id}" data-ziel="gemeinsam">
         <div class="kpi-label">👥 ${escapeHtml(k.name || 'Gemeinschaftskonto')}</div>
         <div class="kpi-value neutral">${fmtEur(gemeinsamSaldo(k, currentMonth))}</div>
         <div class="kpi-sub">gemeinsames Geld · nicht in deinem Vermögen</div>
       </div>`).join('')}
-      <div class="kpi">
+      <div class="kpi" data-kachel="gespart" data-ziel="sparen">
         <div class="kpi-label">💰 Gespart (Monat)</div>
         <div class="kpi-value positive">${fmtEur(sparenMonat(currentMonth))}</div>
         <div class="kpi-sub">Sparen-Fixkosten ${monthLabel(currentMonth)}</div>
       </div>
+      ${dashZusatzKacheln()}
     </div>
 
+    <div class="dash-bloecke">
     ${(() => {
       const z = getSparziel();
       if (!z.aktiv || z.summe <= 0) return '';
@@ -3391,7 +3575,7 @@ function dashboard() {
       const erreicht = ist >= z.summe;
       const barPct = Math.min(100, pct);
       const rest = z.summe - ist;
-      return `<div class="card" style="margin-bottom:16px">
+      return `<div class="card dash-voll" data-block="sparziel">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
           <div style="display:flex;align-items:center;gap:10px">
             <span style="font-size:20px">🎯</span>
@@ -3415,8 +3599,7 @@ function dashboard() {
       </div>` ;
     })()}
 
-    <div style="display:grid;grid-template-columns:1.2fr 0.8fr;gap:14px">
-      <div class="card">
+      <div class="card dash-breit" data-block="diagramm">
         <div class="card-header" style="gap:8px">
           <button class="btn-icon" onclick="dashChartWechseln(-1)" title="Vorheriges Diagramm">‹</button>
           <h3 style="flex:1;text-align:center;min-width:0">${DASH_CHARTS[dashChartIdx()].titel}</h3>
@@ -3430,14 +3613,11 @@ function dashboard() {
         </div>
         <div id="catDrill">${dashDrilldownHtml()}</div>
       </div>
-      <div class="card">
+      <div class="card dash-schmal" data-block="kalender">
         <div class="card-header"><h3>Kostenkalender ${monthLabel(currentMonth)}</h3></div>
         <div class="timeline">${timelineHtml || '<div class="empty-state"><p>Keine Fixkosten</p></div>'}</div>
       </div>
-    </div>
-
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
-      <div class="card">
+      <div class="card dash-halb" data-block="top">
         <div class="card-header">
           <h3>Top Ausgaben</h3>
           <button class="btn btn-ghost btn-sm" onclick="navigate('ausgaben')">Alle →</button>
@@ -3452,7 +3632,7 @@ function dashboard() {
           </tr>`).join('')}</tbody>
         </table></div>` : '<div class="empty-state"><div class="empty-icon">✅</div><p>Keine Ausgaben diesen Monat</p></div>'}
       </div>
-      <div class="card">
+      <div class="card dash-halb" data-block="bilanz">
         <div class="card-header"><h3>Bilanz</h3></div>
         <div style="display:grid;gap:8px">
           ${[

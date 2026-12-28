@@ -313,6 +313,19 @@ input[type="checkbox"]:disabled { opacity: .4; cursor: not-allowed; }
 .kpi-value.negative { color: var(--red); }
 .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
 
+/* DASHBOARD: Blöcke und Anpassen */
+.dash-bloecke { display: flex; flex-wrap: wrap; gap: 14px; align-items: stretch; }
+.dash-bloecke > * { min-width: 0; margin: 0; }
+.dash-voll { flex: 1 1 100%; }
+.dash-breit { flex: 1 1 calc(60% - 7px); }
+.dash-schmal { flex: 1 1 calc(40% - 7px); }
+.dash-halb { flex: 1 1 calc(50% - 7px); }
+.dash-edit { cursor: grab; border-style: dashed; border-color: var(--accent); }
+.dash-edit > :not(.dash-auge) { pointer-events: none; }
+.dash-aus { opacity: .4; }
+.dash-zieht { opacity: .6; }
+.dash-auge { display: block; margin-top: 8px; font-size: 11px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; }
+
 /* TABLES */
 .table-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid var(--border); }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
