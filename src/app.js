@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.80', date: '2026-12-28', changes: [
+    '**Neu: Gemeinschaftskonto.** Unter Einstellungen → Konten den Haken „Gemeinsam“ setzen. Dein Saldo bleibt dein Anteil; der Anteil der zweiten Person wird dazu angezeigt, ohne in Vermögen oder Einnahmen zu zählen.',
+    '**Behoben: Leeres Dashboard nach dem Start.** Der Monat passt jetzt zum gewählten Jahr.',
+    '**Behoben: Sparziel und Auswertungen** zählen auch Sparposten mit Zielkonto „Extern“.',
+  ]},
   { v: '1.0.79', date: '2026-12-28', changes: [
     '**Behoben: „Gespart (Monat)“ im Dashboard.** Sparposten mit Zielkonto „Extern“ (z. B. ein externes Depot) zählen jetzt mit.',
   ]},
@@ -832,7 +837,41 @@ function sparenKumuliertBisMonat(month) {
     if (s.skipCashflow || s.txType === 'bestand') return;
     summe += (+s.amount||0);
   });
+  // Externes Sparen erzeugt keine Spareinträge – fällige Beiträge direkt mitzählen.
+  const heute = thisMonth();
+  (state.fixkosten||[]).forEach(f => {
+    if ((f.category||f.cat) !== 'Sparen' || !f.sparenLink || !f.sparenLink.extern) return;
+    monthsBetween(yr + '-01', month || currentMonth).forEach(m => {
+      if (m > heute || !fixkostenAktivImMonat(f, m) || !faelligkeitstagErreicht(f.day, m, heute)) return;
+      // Früher angelegte Einträge (vor dem Umstellen auf „Extern“) nicht doppelt zählen.
+      if ((state.sparen||[]).some(s => String(s.autoFromFixkostenId) === String(f.id)
+          && (s.month || (s.date||'').slice(0,7)) === m)) return;
+      summe += fixkostBetrag(f, m);
+    });
+  });
   return Math.round(summe * 100) / 100;
+}
+
+// ── Gemeinschaftskonto ──────────────────────────────────────────────────────
+// Der Kontosaldo enthält nur den eigenen Anteil. Der Anteil der zweiten Person
+// wird nur angezeigt und zählt weder zum Vermögen noch zu den Einnahmen.
+function partnerStand(k, month) {
+  if (!k || !k.gemeinsam) return 0;
+  let summe = +k.partnerStart || 0;
+  const rate = +k.partnerRate || 0;
+  if (rate && k.partnerAb && month >= k.partnerAb) summe += rate * monthsBetween(k.partnerAb, month).length;
+  return Math.round(summe * 100) / 100;
+}
+// Felder fürs neue Jahr: Stand zum Jahresende wird Startstand, Rate läuft weiter.
+function partnerUebernahme(k, prev) {
+  if (!k.gemeinsam) return {};
+  const ny = String(+prev + 1);
+  return {
+    gemeinsam: true,
+    partnerStart: partnerStand(k, prev + '-12'),
+    partnerRate: +k.partnerRate || 0,
+    partnerAb: k.partnerAb && k.partnerAb > prev + '-12' ? k.partnerAb : (k.partnerRate ? ny + '-01' : ''),
+  };
 }
 
 function createEmptyYearData(year) {
@@ -891,6 +930,14 @@ function getYearData(year) {
     }
   });
   return state.years[year];
+}
+// Monat beim Start, passend zum gewählten Jahr: laufendes Jahr = heutiger Monat,
+// künftiges Jahr = Januar, vergangenes Jahr = Dezember.
+function startMonat(jahr, heute) {
+  const j = String(jahr);
+  if (j > heute.slice(0, 4)) return j + '-01';
+  if (j < heute.slice(0, 4)) return j + '-12';
+  return heute;
 }
 function setSelectedYear(year) {
   year = String(year);
@@ -1669,8 +1716,9 @@ function updateKonto(id, field, val) {
   if (!requireUnlocked()) return;
   const k = kontoById(id);
   if (!k) return;
-  if (field === 'start') val = +val || 0;
+  if (field === 'start' || field === 'partnerStart' || field === 'partnerRate') val = +val || 0;
   k[field] = val;
+  if (field === 'partnerRate' && val && !k.partnerAb) k.partnerAb = currentMonth;
   if (field === 'start') syncStartgeldAusKonten();
   saveData(); renderPage();
 }
@@ -3184,6 +3232,13 @@ function dashboard() {
         <div class="kpi-label">Cashflow · ${k.name}</div>
         <div class="kpi-value ${cfM >= 0 ? 'positive' : 'negative'}">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</div>
         <div class="kpi-sub">Saldo ${fmtEur(saldo)}</div>
+      </div>`; }).join('')}
+      ${getKonten().filter(k => k.gemeinsam).map(k => {
+        const meins = kontoSaldo(k.id);
+        return `<div class="kpi">
+        <div class="kpi-label">👥 ${escapeHtml(k.name || 'Gemeinschaftskonto')}</div>
+        <div class="kpi-value neutral">${fmtEur(meins + partnerStand(k, currentMonth))}</div>
+        <div class="kpi-sub">dein Anteil ${fmtEur(meins)}</div>
       </div>`; }).join('')}
       <div class="kpi">
         <div class="kpi-label">💰 Gespart (Monat)</div>
@@ -7295,12 +7350,24 @@ function einstellungen() {
             <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap;cursor:pointer">
               <input type="checkbox" ${k.cashflow?'checked':''} onchange="updateKonto('${k.id}','cashflow',this.checked)" /> Cashflow
             </label>
+            <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap;cursor:pointer" title="Konto mit einer zweiten Person. Startwert und Saldo sind nur dein Anteil.">
+              <input type="checkbox" ${k.gemeinsam?'checked':''} onchange="updateKonto('${k.id}','gemeinsam',this.checked)" /> Gemeinsam
+            </label>
             <span style="font-size:12px;color:var(--muted);white-space:nowrap">Saldo: ${fmtEur(kontoSaldo(k.id))}</span>
             <button class="btn-icon" onclick="setKontoIstStand('${k.id}')" title="Aktuellen Kontostand setzen – legt eine Korrektur-Buchung an, damit der Saldo deinem echten Stand entspricht" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🎯 Stand setzen</button>
             <button class="btn-icon" onclick="zeigeSaldoDiagnose('${k.id}')" title="Zeigt, woraus sich der Saldo zusammensetzt" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🔍 Diagnose</button>
             <button class="btn-icon" onclick="resetKontoKorrekturen('${k.id}')" title="Entfernt alle alten Kontostand-Korrekturen dieses Kontos (danach neu „Stand setzen“)" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🧹 Korrekturen</button>
             ${getKonten().length>1 ? `<button class="btn-icon danger" onclick="deleteKonto('${k.id}')" title="${deletePinIsSet()?'Konto löschen (PIN erforderlich)':'Konto löschen'}">${deletePinIsSet()?'🔒':'×'}</button>` : ''}
-          </div>`).join('')}
+          </div>
+          ${k.gemeinsam ? `<div style="display:flex;gap:8px;align-items:center;margin:0 0 14px 12px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
+            <span>👥 Anteil der zweiten Person – Stand</span>
+            <input type="number" step="0.01" value="${(+k.partnerStart||0).toFixed(2)}" onchange="updateKonto('${k.id}','partnerStart',this.value)" style="width:100px;text-align:right" />
+            <span>plus monatlich</span>
+            <input type="number" step="0.01" value="${(+k.partnerRate||0).toFixed(2)}" onchange="updateKonto('${k.id}','partnerRate',this.value)" style="width:90px;text-align:right" />
+            <span>ab</span>
+            <input type="month" value="${k.partnerAb||''}" onchange="updateKonto('${k.id}','partnerAb',this.value)" style="width:150px" />
+            <span>Gesamt auf dem Konto: <strong>${fmtEur(kontoSaldo(k.id) + partnerStand(k, currentMonth))}</strong> · dein Anteil ${fmtEur(kontoSaldo(k.id))}</span>
+          </div>` : ''}`).join('')}
         <div style="margin-top:14px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span style="font-size:16px">${deletePinIsSet()?'🔒':'🔓'}</span>
@@ -12849,7 +12916,7 @@ function jwFixkostBetraege(p) {
 function jwStartstaendeBerechnen(ny) {
   const prev = String(+ny - 1);
   if (!state.years[prev]) return [];
-  return jwMitJahr(prev, () => getKonten(prev).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: kontoSaldo(k.id, prev + '-12') })));
+  return jwMitJahr(prev, () => getKonten(prev).map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: kontoSaldo(k.id, prev + '-12'), ...partnerUebernahme(k, prev) })));
 }
 function jwUeblichesGehalt(py) {
   const werte = Object.keys(py.incomeByMonth || {}).sort().map(m => +(py.incomeByMonth[m] || {}).gehalt || 0).filter(v => v > 0).slice(-6);
@@ -12933,7 +13000,7 @@ function jwAnwenden(plan) {
   if (plan.opt.konten) {
     const ks = jwStartstaendeBerechnen(ny);
     if (ks.length) {
-      yd.konten = ks.map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: +k.start || 0 }));
+      yd.konten = ks.map(k => ({ ...k, start: +k.start || 0 }));
       yd.startBalance = jwRund(ks.reduce((s, k) => s + (+k.start || 0), 0));
       yd.startAusVorjahr = true;
       if (state.config && state.config.incomeKonten && state.config.incomeKonten[prev]) {
@@ -14589,15 +14656,13 @@ window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
   const newMonths = monthsBetween(yr + '-01', yr + '-12');
   allMonths2026 = newMonths;
   // Sync currentMonth to selected year
-  currentMonth = yr + '-' + (new Date().getMonth()+1+'').padStart(2,'0');
-  if (!allMonths2026.includes(currentMonth)) currentMonth = allMonths2026[0];
+  currentMonth = startMonat(yr, thisMonth());
   if (window.EA) { try { const v = await window.EA.getVersion(); if(el('appVersion')) el('appVersion').textContent = 'v' + v; } catch {} }
   // Load saved username
   if (state.meta.userName) {
     const un = document.getElementById('userName');
     if (un) un.textContent = state.meta.userName;
   }
-  currentMonth = thisMonth();
 
   applySettings();
   pvNavSichtbarkeit();
