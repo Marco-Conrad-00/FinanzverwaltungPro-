@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.84', date: '2026-12-28', changes: [
+    '**Neu: Verkaufserlös aufs Konto.** Beim Verkauf wählst du das Zielkonto, beim Kauf das bezahlende Konto.',
+    '**Neu: „Ganze Position verkauft“** – nur den ausgezahlten Betrag eintragen.',
+    '**Geändert:** Verkäufe und Wiederanlagen zählen nicht mehr bei „Gespart“; komplett verkaufte Positionen verschwinden aus dem Depot.',
+  ]},
   { v: '1.0.83', date: '2026-12-28', changes: [
     '**Neu: Dashboard anpassen.** Kacheln und Blöcke per Ziehen verschieben oder ausblenden („⚙ Anpassen“).',
     '**Neu: Kacheln** „Noch verfügbar“, „Nächste Abbuchungen“, „Vermögen gesamt“ und „Offen“.',
@@ -835,6 +840,25 @@ function repeatLabel(r) {
   return n === 1 ? 'monatlich' : ('alle ' + n + ' Monate');
 }
 
+// Neues Sparen: kein Altbestand, kein Verkauf, keine Wiederanlage eines Erlöses.
+function zaehltAlsSparen(s) {
+  return !(s.skipCashflow || s.txType === 'bestand' || s.txType === 'verkauf' || s.umschichtung);
+}
+// Komplett verkaufte Position (nichts mehr im Bestand).
+function positionVerkauft(trades, units) {
+  return Math.abs(units) < 1e-4 && trades.some(t => t.txType === 'verkauf');
+}
+
+// Netto in Wertpapiere geflossenes Geld eines Kontos (Verkäufe zählen negativ).
+function wertpapierFluss(kontoId, imZeitraum) {
+  return (state.sparen || []).reduce((sum, s) => {
+    const wp = s && (s.wertpapier || s.etf);
+    if (!wp || !(wp.symbol || wp.ticker) || s.txType === 'bestand' || s.skipCashflow) return sum;
+    if ((s.vonKonto || s.kontoId) !== kontoId) return sum;
+    return imZeitraum(s.month || (s.date || '').slice(0, 7)) ? sum + (+s.amount || 0) : sum;
+  }, 0);
+}
+
 function sparenKumuliertBisMonat(month) {
   const yr = (month || currentMonth).slice(0,4);
   let summe = 0;
@@ -846,7 +870,7 @@ function sparenKumuliertBisMonat(month) {
     // Bestandsübernahmen sind bereits vorher angespartes Vermögen und dürfen
     // die Sparleistung des laufenden Jahres nicht aufblähen. Das Kennzeichen
     // wurde zwar gesetzt, bisher aber nirgends ausgewertet.
-    if (s.skipCashflow || s.txType === 'bestand') return;
+    if (!zaehltAlsSparen(s)) return;
     summe += (+s.amount||0);
   });
   // Externes Sparen erzeugt keine Spareinträge – fällige Beiträge direkt mitzählen.
@@ -2432,7 +2456,8 @@ function kontoCashflowMonat(kontoId, month) {
     if ((e.date||'').slice(0,7) === month) erst -= amt;
     if (e.status === 'erstattet' && (e.erstattetAm||'').slice(0,7) === month) erst += amt;
   });
-  cf += -eink + spesen + erst;
+  // Wertpapiere: Kauf mindert, Verkaufserlös erhöht das gewählte Konto.
+  cf += -eink + spesen + erst - wertpapierFluss(kontoId, m => m === month);
 
   return Math.round(cf * 100) / 100;
 }
@@ -3361,12 +3386,14 @@ function dashVermoegen(month) {
     const wp = s.wertpapier || s.etf;
     const sym = wp && (wp.symbol || wp.ticker);
     if (!sym || typeof s.units !== 'number') return;
-    const p = papiere[sym] = papiere[sym] || { units: 0, einstand: 0 };
+    const p = papiere[sym] = papiere[sym] || { units: 0, einstand: 0, trades: [] };
+    p.trades.push(s);
     p.units += s.units;
     p.einstand += sparenEinstand(s);
   });
   let depot = 0;
   Object.keys(papiere).forEach(sym => {
+    if (positionVerkauft(papiere[sym].trades, papiere[sym].units)) return;
     const k = (state.etfKurse || {})[sym];
     depot += (k && k.kurs) ? papiere[sym].units * kursEUR(k) : papiere[sym].einstand;
   });
@@ -3990,7 +4017,7 @@ function jahresMonatswerte(jahr, art) {
     let spar = 0;
     (yd.sparen||[]).forEach(x => {
       const sm = x.month || (x.date||'').slice(0,7);
-      if (sm === m && x.txType !== 'bestand' && !x.skipCashflow) spar += (+x.amount||0);
+      if (sm === m && zaehltAlsSparen(x)) spar += (+x.amount||0);
     });
     if (art === 'ein') return Math.round(ein*100)/100;
     if (art === 'aus') return Math.round(aus*100)/100;
@@ -4105,7 +4132,7 @@ function renderJahresCharts() {
         let s = 0;
         (state.sparen||[]).forEach(x => {
           const sm = x.month || (x.date||'').slice(0,7);
-          if (sm === m && x.txType !== 'bestand' && !x.skipCashflow) s += (+x.amount||0);
+          if (sm === m && zaehltAlsSparen(x)) s += (+x.amount||0);
         });
         return Math.round(s*100)/100;
       });
@@ -6396,7 +6423,7 @@ function buildEtfLiveSection() {
     // Depot merken – Bestandsübernahmen sind die verlässlichste Quelle
     if (s.depot && (!p.depot || s.txType === 'bestand')) p.depot = s.depot;
   });
-  const list = Object.values(positions);
+  const list = Object.values(positions).filter(p => !positionVerkauft(p.trades, p.units));
   if (!list.length) return '';
 
   const cards = list.map(p => {
@@ -6513,6 +6540,8 @@ function openSparenModal() {
   if (wpTyp) wpTyp.value = 'etf';
   const txType = document.getElementById('sp_tx_type');
   if (txType) txType.value = 'kauf';
+  ['sp_ganz', 'sp_um'].forEach(id => { const c = document.getElementById(id); if (c) c.checked = false; });
+  spKontoFelder();
   const txMode = document.getElementById('sp_tx_mode');
   if (txMode) txMode.value = 'amount';
   // Hide unit/price fields by default
@@ -6554,11 +6583,15 @@ function editSparenEntry(id) {
       document.getElementById('sp_wp_search').value  = wp.name || '';
       // Set transaction details
       document.getElementById('sp_tx_type').value = entry.txType || (entry.amount < 0 ? 'verkauf' : 'kauf');
+      spKontoFelder(entry.vonKonto || entry.kontoId || '');
+      document.getElementById('sp_um').checked = !!entry.umschichtung;
+      // Automatische Sparplan-Einträge zahlt schon die Fixkost – keine zweite Kontobuchung.
+      if (entry.autoFromFixkostenId) document.getElementById('sp_konto_label').classList.add('hidden');
       if (entry.units) {
         document.getElementById('sp_tx_mode').value = 'units';
         onTxModeChange();
-        document.getElementById('sp_tx_units').value = Math.abs(+entry.units).toFixed(4);
-        document.getElementById('sp_tx_price').value = (+entry.price || 0).toFixed(2);
+        document.getElementById('sp_tx_units').value = +Math.abs(+entry.units).toFixed(6);
+        document.getElementById('sp_tx_price').value = +(+entry.price || 0).toFixed(6);
       }
       if (entry.fees) document.getElementById('sp_tx_fees').value = (+entry.fees).toFixed(2);
     }
@@ -6660,8 +6693,27 @@ window.onWpSearchInput = onWpSearchInput;
 window.selectWertpapier = selectWertpapier;
 window.onTxModeChange = onTxModeChange;
 
+// Kontoauswahl und Häkchen passend zu Kauf/Verkauf/Bestand. gewaehlt = gespeichertes Konto.
+function spKontoFelder(gewaehlt) {
+  const type = document.getElementById('sp_tx_type')?.value;
+  const sel = document.getElementById('sp_konto');
+  if (!sel) return;
+  const verkauf = type === 'verkauf';
+  const anbieter = (document.getElementById('sp_anbieter')?.value || '').toLowerCase();
+  const passend = getKonten().find(k => anbieter && (k.name || '').toLowerCase().includes(anbieter));
+  sel.innerHTML = (verkauf ? '<option value="?">– bitte wählen –</option>' : '') +
+    '<option value="">– keine Kontobuchung –</option>' +
+    getKonten().map(k => '<option value="' + escapeHtml(k.id) + '">' + escapeHtml(k.name || 'Konto') + '</option>').join('');
+  sel.value = gewaehlt !== undefined ? gewaehlt : verkauf ? '?' : (passend ? passend.id : '');
+  document.getElementById('sp_konto_text').textContent = verkauf ? 'Erlös geht auf Konto' : 'Bezahlt von Konto';
+  document.getElementById('sp_konto_label').classList.toggle('hidden', type === 'bestand');
+  document.getElementById('sp_ganz_label').style.display = verkauf ? 'flex' : 'none';
+  document.getElementById('sp_um_label').style.display = type === 'kauf' ? 'flex' : 'none';
+}
+
 function onSpTxTypeChange() {
   const type = document.getElementById('sp_tx_type')?.value;
+  spKontoFelder();
   if (type === 'bestand') {
     // Force unit-mode (need stückzahl + kaufkurs to compute G/V correctly)
     const modeSel = document.getElementById('sp_tx_mode');
@@ -6808,18 +6860,32 @@ async function saveSparenModal() {
     txType = document.getElementById('sp_tx_type')?.value || 'kauf';
     fees = +(document.getElementById('sp_tx_fees')?.value) || 0;
     const mode = document.getElementById('sp_tx_mode')?.value || 'amount';
-    if (mode === 'units') {
+    const ganz = txType === 'verkauf' && document.getElementById('sp_ganz')?.checked;
+    if (txType === 'verkauf' && document.getElementById('sp_konto')?.value === '?') {
+      await uiAlert({ title: 'Konto fehlt', icon: '⚠', message: 'Bitte wählen, auf welches Konto der Erlös geht.' }); return;
+    }
+    if (ganz) {
+      // Gesamten Bestand des Papiers ausbuchen (bevorzugt im gewählten Depot).
+      const dep = document.getElementById('sp_anbieter')?.value || '';
+      const alle = (state.sparen || []).filter(s => String(s.id) !== state._editingSparenId &&
+        ((s.wertpapier || s.etf || {}).symbol || (s.etf || {}).ticker) === symbol);
+      const imDepot = alle.filter(s => s.depot === dep);
+      units = +(imDepot.length ? imDepot : alle).reduce((a, s) => a + (+s.units || 0), 0).toFixed(6);
+      if (!symbol || units <= 0) { await uiAlert({ title: 'Kein Bestand', icon: '⚠', message: 'Zu diesem Wertpapier ist im gewählten Jahr kein Bestand erfasst.' }); return; }
+      if (!amount) { await uiAlert({ title: 'Betrag fehlt', icon: '⚠', message: 'Bitte den ausgezahlten Betrag eingeben (Eingabemodus „Eingezahlter Betrag“).' }); return; }
+      price = (amount + fees) / units;
+    } else if (mode === 'units') {
       units = +(document.getElementById('sp_tx_units')?.value) || 0;
       price = +(document.getElementById('sp_tx_price')?.value) || 0;
       if (!units || !price) { await uiAlert({ title: 'Werte fehlen', icon: '⚠', message: 'Bitte Stückzahl und Kurs eingeben.' }); return; }
-      amount = +(units * price + fees).toFixed(2);
+      amount = +(units * price + (txType === 'verkauf' ? -fees : fees)).toFixed(2);
     } else {
       // amount-Modus
       if (!amount) { await uiAlert({ title: 'Betrag fehlt', icon: '⚠', message: 'Bitte Betrag eingeben.' }); return; }
       // Try to get current price from cache to compute units
       const cached = symbol ? (state.etfKurse?.[symbol]) : null;
       if (cached?.kurs) {
-        const usable = Math.max(0, amount - fees);
+        const usable = Math.max(0, txType === 'verkauf' ? amount + fees : amount - fees);
         price = +cached.kurs;
         units = +((usable / price).toFixed(6));
       }
@@ -6842,6 +6908,10 @@ async function saveSparenModal() {
     entry.units  = txType === 'verkauf' ? -Math.abs(units) : units;
     entry.price  = price;
     entry.fees   = fees;
+    const konto = document.getElementById('sp_konto')?.value;
+    const auto = state._editingSparenId && (state.sparen.find(s => String(s.id) === state._editingSparenId) || {}).autoFromFixkostenId;
+    if (konto && konto !== '?' && txType !== 'bestand' && !auto) entry.kontoId = konto;
+    if (txType === 'kauf' && document.getElementById('sp_um')?.checked) entry.umschichtung = true;
     // Bestand-Übernahme zählt NICHT zum aktuellen Cashflow (rein historisch)
     if (txType === 'bestand') entry.skipCashflow = true;
     // Legacy compatibility for existing etfLive code
@@ -7108,7 +7178,8 @@ function saldoBreakdown(kontoId) {
     (state.einkaeufe||[]).forEach(e => { if (e.month===m && (e.kontoId||def)===kontoId) b.einkaeufe -= (+e.amount||0); });
     (state.spesen||[]).forEach(t => { if (t.month===m && (t.kontoId||def)===kontoId) b.spesen += (+(t.allowance||0) - +(t.ausgaben||0)); });
   });
-  b.total = Math.round((b.start+b.gehalt+b.nebenjob+b.fixkosten+b.einkaeufe+b.spesen+b.einnahmen+b.regelEinnahmen+b.ausgaben+b.sparTransfer+b.umbuchungen+b.korrekturen)*100)/100;
+  b.wertpapiere = -wertpapierFluss(kontoId, m => !!m && m <= grenze);
+  b.total = Math.round((b.wertpapiere+b.start+b.gehalt+b.nebenjob+b.fixkosten+b.einkaeufe+b.spesen+b.einnahmen+b.regelEinnahmen+b.ausgaben+b.sparTransfer+b.umbuchungen+b.korrekturen)*100)/100;
   return b;
 }
 
@@ -7133,7 +7204,7 @@ function zeigeSaldoDiagnose(kontoId) {
         row('Gehalt', b.gehalt) + row('Nebenjob', b.nebenjob) +
         row('Einnahmen', b.einnahmen, 'einmalig') + row('Wiederkehrende Einnahmen', b.regelEinnahmen) +
         row('Fixkosten', b.fixkosten) + row('Einkäufe', b.einkaeufe) + row('Spesen-Saldo', b.spesen) +
-        row('Ausgaben', b.ausgaben) + row('Sparplan-Zuflüsse', b.sparTransfer, 'intern') +
+        row('Ausgaben', b.ausgaben) + row('Sparplan-Zuflüsse', b.sparTransfer, 'intern') + row('Wertpapiere', b.wertpapiere, 'Käufe und Verkäufe') +
         row('Umbuchungen', b.umbuchungen) + row('Kontostand-Korrekturen', b.korrekturen) +
         '<div style="display:flex;justify-content:space-between;padding:10px 0 2px;margin-top:6px;border-top:2px solid var(--border)"><span><strong>Saldo gesamt</strong></span><span style="font-weight:700;font-size:16px;color:' + (b.total>=0?'var(--green)':'var(--red)') + '">' + fmtEur(b.total) + '</span></div>' +
         (Math.abs(b.korrekturen) > 0.005 ? '<p style="margin:12px 0 0;font-size:12px;color:var(--muted)">💡 Es liegen alte Kontostand-Korrekturen vor (' + fmtEur(b.korrekturen) + '). Falls der Saldo nicht stimmt: „🧹 Korrekturen“ klicken und danach „🎯 Stand setzen“ neu.</p>' : '') +
