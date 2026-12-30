@@ -341,6 +341,12 @@ tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .theme-dark tbody tr:hover td { background: rgba(255,255,255,.03); }
 td.amount { text-align: right; font-weight: 600; white-space: nowrap; }
+/* Summenzeilen bündig mit den Spalten darüber */
+tfoot td { padding: 9px 12px; border-top: 2px solid var(--border); }
+.nowrap { white-space: nowrap; }
+/* Fixkosten: Knöpfe brechen um, statt die Tabelle breit zu schieben */
+td.fix-aktionen { min-width: 260px; line-height: 2.4; }
+td.fix-aktionen .btn-icon { display: inline-flex; vertical-align: middle; margin-right: 4px; }
 td.positive { color: var(--green); }
 td.negative { color: var(--red); }
 td.muted { color: var(--muted); font-size: 12px; }

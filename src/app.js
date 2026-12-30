@@ -281,6 +281,12 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.86', date: '2026-12-30', changes: [
+    '**Behoben: Datum von Hand eintippen.** Die Liste baut sich nicht mehr nach jeder Ziffer neu auf – übernommen wird beim Verlassen des Feldes oder mit Enter.',
+    '**Behoben:** Eine neue Umbuchung landet im ausgewählten Monat und Jahr, nicht mehr beim heutigen Datum.',
+    '**Fixkosten übersichtlicher:** längere Bezeichnungen und der Rhythmus sind lesbar, die Knöpfe brechen um, und bei einer Betragsänderung steht der gültige Betrag im Feld.',
+    '**Kleinigkeiten:** Überschrift „Umbuchungen“, Summenzeilen bündig mit ihren Spalten, deutsches Datum in den Listen, kein Umbruch vor dem €-Zeichen auf dem Dashboard.',
+  ]},
   { v: '1.0.85', date: '2026-12-28', changes: [
     '**Behoben:** Der Haken „Ganze Position verkauft“ wird beim Verkauf jetzt angezeigt.',
   ]},
@@ -1015,7 +1021,7 @@ function gemeinsam() {
       .concat(gemeinsamUeberweisungen(k, currentMonth).map(u => ({ date: u.date, art: 'Überweisung',
         text: 'Von ' + jwMitJahr(u.jahr, () => kontoName(u.von)) + (u.note ? ' · ' + u.note : ''), wert: u.betrag, id: null })))
       .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
-      .map(z => '<tr><td>' + escapeHtml(z.date || '') + '</td><td>' + z.art + '</td><td>' + escapeHtml(z.text) + '</td>' +
+      .map(z => '<tr><td>' + escapeHtml(datumDE(z.date)) + '</td><td>' + z.art + '</td><td>' + escapeHtml(z.text) + '</td>' +
         '<td style="text-align:right;color:' + (z.wert < 0 ? 'var(--red)' : 'var(--green)') + '">' + fmtEur(z.wert) + '</td>' +
         '<td>' + (z.id ? '<button class="btn-icon danger" onclick="gemeinsamBuchungLoeschen(\'' + k.id + '\',\'' + z.id + '\')">×</button>'
                        : '<span title="Unter Umbuchungen ändern" style="color:var(--muted)">🔒</span>') + '</td></tr>').join('');
@@ -2596,6 +2602,7 @@ function navigate(page) {
     spesen: ['Reisen', 'Spesen & Geschäftsreisen'],
     fixkosten: ['Planung', 'Fixkosten'],
     sparen: ['Planung', 'Sparen & Depot'],
+    umbuchungen: ['Planung', 'Umbuchungen'],
     gemeinsam: ['Planung', 'Gemeinsame Konten'],
     zaehler: ['Planung', 'Zählerstände'],
     pv: ['Planung', 'PV-Anlage'],
@@ -3555,7 +3562,7 @@ function dashboard() {
       <div class="kpi" data-kachel="einnahmen" data-ziel="einnahmen">
         <div class="kpi-label">Einnahmen</div>
         <div class="kpi-value positive">${fmtEur(f.totalIncome)}</div>
-        <div class="kpi-sub">Gehalt ${fmtEur(f.inc.gehalt)} + NJ ${fmtEur(f.inc.nebenjob)}</div>
+        <div class="kpi-sub"><span class="nowrap">Gehalt ${fmtEur(f.inc.gehalt)}</span> <span class="nowrap">+ NJ ${fmtEur(f.inc.nebenjob)}</span></div>
         ${trendIcon(f.totalIncome, prev.totalIncome)}
       </div>
       <div class="kpi" data-kachel="fixkosten" data-ziel="fixkosten">
@@ -4253,7 +4260,7 @@ function suche() {
     ${rows.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Datum</th><th>Beschreibung</th><th>Typ</th><th>Kategorie</th><th>Konto</th><th style="text-align:right">Betrag</th></tr></thead>
       <tbody>${rows.map(b => `<tr>
-        <td class="muted">${b.date||'–'}</td>
+        <td class="muted">${datumDE(b.date)}</td>
         <td>${(b.text||'–')}</td>
         <td><span class="badge ${b.cls}">${b.art}</span></td>
         <td class="muted">${b.kat||'–'}</td>
@@ -4302,7 +4309,7 @@ function buchungen() {
     ${all.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Datum</th><th>Beschreibung</th><th>Typ</th><th>Kategorie</th><th style="text-align:right">Betrag</th></tr></thead>
       <tbody>${all.map(b => `<tr>
-        <td class="muted">${b.date||'–'}</td>
+        <td class="muted">${datumDE(b.date)}</td>
         <td>${b.desc||b.store||b.source||'–'}</td>
         <td><span class="badge ${b.badgeCls}">${b.type}</span></td>
         <td class="muted">${b.category||b.type||'–'}</td>
@@ -4422,7 +4429,7 @@ function ausgaben() {
       <thead><tr><th>Datum</th><th>Beschreibung</th><th>Betrag</th><th>Konto</th><th></th></tr></thead>
       <tbody>
         ${korrekturen.map(a => { const _k=kontoById(a.kontoId||defaultKontoId()); const _n=_k?_k.name:'Konto';
-          return `<tr><td>${a.date||''}</td><td>${a.desc||'Kontostand-Abgleich'}</td><td style="text-align:right">−${fmtEur(a.amount)}</td><td>${_n}</td><td><button class="btn-icon danger" onclick="deleteAusgabe('${a.id}')" title="Korrektur löschen">×</button></td></tr>`;
+          return `<tr><td>${datumDE(a.date)}</td><td>${a.desc||'Kontostand-Abgleich'}</td><td style="text-align:right">−${fmtEur(a.amount)}</td><td>${_n}</td><td><button class="btn-icon danger" onclick="deleteAusgabe('${a.id}')" title="Korrektur löschen">×</button></td></tr>`;
         }).join('')}
       </tbody>
     </table></div>
@@ -4918,7 +4925,7 @@ function einnahmen() {
         <thead><tr><th>Datum</th><th>Beschreibung</th><th>Betrag</th><th>Konto</th><th></th></tr></thead>
         <tbody>
           ${korrekturen.map(e => { const _k=kontoById(e.kontoId||defaultKontoId()); const _n=_k?_k.name:'Konto';
-            return `<tr><td>${e.date||''}</td><td>${e.source||'Kontostand-Abgleich'}</td><td style="text-align:right">${fmtEur(e.amount)}</td><td>${_n}</td><td><button class="btn-icon danger" onclick="deleteEinnahme('${e.id}')" title="Korrektur löschen">×</button></td></tr>`;
+            return `<tr><td>${datumDE(e.date)}</td><td>${e.source||'Kontostand-Abgleich'}</td><td style="text-align:right">${fmtEur(e.amount)}</td><td>${_n}</td><td><button class="btn-icon danger" onclick="deleteEinnahme('${e.id}')" title="Korrektur löschen">×</button></td></tr>`;
           }).join('')}
         </tbody>
       </table></div>
@@ -5709,15 +5716,17 @@ function fixkosten() {
             const _vkn = _vk ? _vk.name : 'Default';
             const _vonBtn = `<button class="btn-icon" title="Von Konto (woher das Geld abgeht): ${_vkn} – klicken zum Ändern" onclick="pickFixkKonto('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🏦 ${_vkn}</button>`;
             return `<tr style="${active?'':'opacity:.4'}">
-              <td><input type="text" value="${f.name}" onchange="updateFixk('${f.id}','name',this.value)" />${fixVertragsInfo(f)}</td>
+              <td><input type="text" value="${f.name}" title="${String(f.name||'').replace(/"/g,'&quot;')}" onchange="updateFixk('${f.id}','name',this.value)" style="min-width:300px" />${fixVertragsInfo(f)}</td>
               <td><select onchange="updateFixk('${f.id}','category',this.value)">${['Wohnen','Versicherung','Abo','Kredit','Sparen','Freizeit','Sonstiges'].map(c=>`<option value="${c}" ${c===(f.category||f.cat)?'selected':''}>${c}</option>`).join('')}</select></td>
-              <td><select onchange="updateFixk('${f.id}','interval',+this.value)" title="Wie oft wird abgebucht? Voller Betrag im ersten Monat des Intervalls.">${[[1,'monatlich'],[2,'alle 2 Monate'],[3,'alle 3 Monate'],[6,'alle 6 Monate'],[12,'jährlich']].map(([v,l])=>`<option value="${v}" ${(+f.interval||1)===v?'selected':''}>${l}</option>`).join('')}</select></td>
+              <td><select onchange="updateFixk('${f.id}','interval',+this.value)" style="min-width:128px" title="Wie oft wird abgebucht? Voller Betrag im ersten Monat des Intervalls.">${[[1,'monatlich'],[2,'alle 2 Monate'],[3,'alle 3 Monate'],[6,'alle 6 Monate'],[12,'jährlich']].map(([v,l])=>`<option value="${v}" ${(+f.interval||1)===v?'selected':''}>${l}</option>`).join('')}</select></td>
               <td><input type="month" value="${f.start}" onchange="updateFixk('${f.id}','start',this.value)" style="width:145px"/></td>
               <td><input type="month" value="${f.end}" onchange="updateFixk('${f.id}','end',this.value)" style="width:145px"/></td>
               <td><input type="month" value="${f.laufzeitEnde||''}" onchange="updateFixk('${f.id}','laufzeitEnde',this.value)" style="width:145px" title="Echtes Vertragsende – wird beim Jahreswechsel übernommen; leer = unbefristet"/></td>
               <td><input type="number" value="${f.day||1}" onchange="updateFixk('${f.id}','day',+this.value)" style="width:60px;text-align:center" min="1" max="31"/></td>
-              <td style="white-space:nowrap"><input type="number" value="${(+f.amount||0).toFixed(2)}" onchange="updateFixk('${f.id}','amount',+this.value)" step="0.01" style="width:90px;text-align:right" title="Grundbetrag${hatAktiveDynamik(f)?' (ohne Dynamik)':''}"/> ${currencySymbol()}${(() => { if (!hatAktiveDynamik(f)) return ''; const eff = fixkostBetrag(f, currentMonth); const d = f.dynamik; const istZukunft = d.abMonat > currentMonth; const lbl = istZukunft ? ('ab ' + monthLabel(d.abMonat)) : 'akt.'; const wlbl = d.typ==='prozent' ? ('+'+fmt(+d.wert||0)+' %') : ('+'+fmtEur(+d.wert||0)); return `<div style="font-size:10px;color:var(--accent);white-space:nowrap;margin-top:2px" title="Dynamik ${wlbl}${d.intervallMonate>0?(' alle '+d.intervallMonate+' Monate'):' einmalig'} ab ${monthLabel(d.abMonat)}">⚡ ${fmtEur(eff)} ${lbl}</div>`; })()}${(f.betraege || []).length ? '<div style="font-size:10px;color:var(--accent);white-space:nowrap;margin-top:2px">' + aenderungHinweis(f.betraege, currentMonth, fmtEur) + '</div>' : ''}</td>
-              <td style="white-space:nowrap">${versFuerFix(f) ? '' : `<button class="btn-icon" title="Vertrag dazu anlegen (Anbieter, Nummer, Kündigungsfrist, Dokument)" onclick="fixVertragAnlegen('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px">📄</button>`}${f.gekuendigtZum ? '' : `<button class="btn-icon" title="Kündigen zum Datum – optional durch neuen Tarif ersetzen" onclick="vertragKuendigen('fix','${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px">🚫</button>`}<button class="btn-icon" title="Betrag ändern ab einem Datum (Vertrag läuft weiter)" onclick="openBetragModal('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px;${(f.betraege||[]).length?'color:var(--accent)':''}">✏️</button><button class="btn-icon" title="Dynamik (automatische Erhöhung) einrichten/bearbeiten" onclick="openDynamikModal('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px;${hatAktiveDynamik(f)?'color:var(--accent)':''}">⚡</button>${_vonBtn}${_zielBtn}${_depotBtn}<button class="btn-icon danger" onclick="deleteFixk('${f.id}')">×</button></td>
+              <td style="white-space:nowrap">${fixkostAenderung(f, currentMonth) && !hatAktiveDynamik(f)
+                ? `<input type="number" readonly value="${fixkostBetrag(f, currentMonth).toFixed(2)}" onclick="openBetragModal('${f.id}')" style="width:90px;text-align:right;cursor:pointer" title="Gültiger Betrag in diesem Monat – zum Ändern klicken (Grundbetrag ${fmtEur(+f.amount||0)})"/>`
+                : `<input type="number" value="${(+f.amount||0).toFixed(2)}" onchange="updateFixk('${f.id}','amount',+this.value)" step="0.01" style="width:90px;text-align:right" title="Grundbetrag${hatAktiveDynamik(f)?' (ohne Dynamik)':''}"/>`} ${currencySymbol()}${(() => { if (!hatAktiveDynamik(f)) return ''; const eff = fixkostBetrag(f, currentMonth); const d = f.dynamik; const istZukunft = d.abMonat > currentMonth; const lbl = istZukunft ? ('ab ' + monthLabel(d.abMonat)) : 'akt.'; const wlbl = d.typ==='prozent' ? ('+'+fmt(+d.wert||0)+' %') : ('+'+fmtEur(+d.wert||0)); return `<div style="font-size:10px;color:var(--accent);white-space:nowrap;margin-top:2px" title="Dynamik ${wlbl}${d.intervallMonate>0?(' alle '+d.intervallMonate+' Monate'):' einmalig'} ab ${monthLabel(d.abMonat)}">⚡ ${fmtEur(eff)} ${lbl}</div>`; })()}${(f.betraege || []).length ? '<div style="font-size:10px;color:var(--accent);white-space:nowrap;margin-top:2px">' + aenderungHinweis(f.betraege, currentMonth, fmtEur) + '</div>' : ''}</td>
+              <td class="fix-aktionen">${versFuerFix(f) ? '' : `<button class="btn-icon" title="Vertrag dazu anlegen (Anbieter, Nummer, Kündigungsfrist, Dokument)" onclick="fixVertragAnlegen('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px">📄</button>`}${f.gekuendigtZum ? '' : `<button class="btn-icon" title="Kündigen zum Datum – optional durch neuen Tarif ersetzen" onclick="vertragKuendigen('fix','${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px">🚫</button>`}<button class="btn-icon" title="Betrag ändern ab einem Datum (Vertrag läuft weiter)" onclick="openBetragModal('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px;${(f.betraege||[]).length?'color:var(--accent)':''}">✏️</button><button class="btn-icon" title="Dynamik (automatische Erhöhung) einrichten/bearbeiten" onclick="openDynamikModal('${f.id}')" style="width:auto;min-width:0;padding:0 8px;font-size:12px;${hatAktiveDynamik(f)?'color:var(--accent)':''}">⚡</button>${_vonBtn}${_zielBtn}${_depotBtn}<button class="btn-icon danger" onclick="deleteFixk('${f.id}')">×</button></td>
             </tr>`;
           }).join('')}
         </tbody>
@@ -6308,7 +6317,8 @@ function addUmbuchung() {
   if (ks.length < 2) { showToast('Mindestens zwei Konten nötig für eine Umbuchung','info'); return; }
   const von = (ks.find(k=>k.cashflow) || ks[0]).id;
   const nach = (ks.find(k=>k.id!==von) || ks[1] || ks[0]).id;
-  const u = { id: uid(), date: today(), month: currentMonth, vonKonto: von, nachKonto: nach, amount: 0, note: '' };
+  const datum = today().slice(0, 7) === currentMonth ? today() : currentMonth + '-01';
+  const u = { id: uid(), date: datum, month: currentMonth, vonKonto: von, nachKonto: nach, amount: 0, note: '' };
   state.umbuchungen.push(u);
   saveData(); renderPage();
 }
@@ -15125,7 +15135,7 @@ window.AZ_STANDARD_TEXT   = AZ_STANDARD_TEXT;
     showTermsModal(() => {});
   }
   // Apply saved startPage from settings
-  const validPages = ['gemeinsam','dashboard','jahresuebersicht','buchungen','einkaeufe','ausgaben','einnahmen','arbeitszeit','spesen','fixkosten','sparen','zaehler','pv','analyse','finanzprodukte','versicherungen','tabellen','einstellungen'];
+  const validPages = ['umbuchungen','gemeinsam','dashboard','jahresuebersicht','buchungen','einkaeufe','ausgaben','einnahmen','arbeitszeit','spesen','fixkosten','sparen','zaehler','pv','analyse','finanzprodukte','versicherungen','tabellen','einstellungen'];
   const savedStart = state.config?.startPage;
   const startPage = (savedStart && validPages.includes(savedStart)) ? savedStart : 'dashboard';
   navigate(startPage);
@@ -15609,3 +15619,30 @@ window.setManualPrice = setManualPrice;
 
 
 
+
+// Datums-, Monats- und Zeitfelder melden beim Tippen schon nach jeder Ziffer eine
+// Änderung. Die Liste wurde dann sofort neu aufgebaut: das Feld verlor den Fokus,
+// es blieb ein halbes Datum (z. B. Jahr 0002) stehen und die Zeile sprang weg.
+// Deshalb wird Getipptes erst beim Verlassen des Feldes oder mit Enter übernommen.
+(function datumErstFertigTippen() {
+  const istFeld = (t) => !!(t && t.matches && t.matches('input[type="date"],input[type="month"],input[type="time"]'));
+  const uebernehmen = (t) => {
+    delete t.dataset.tippt;
+    if (t.dataset.offen !== '1') return;
+    delete t.dataset.offen;
+    t.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  document.addEventListener('keydown', (e) => {
+    if (!istFeld(e.target)) return;
+    if (e.key === 'Enter') uebernehmen(e.target);
+    else if (/^(\d|ArrowUp|ArrowDown|Backspace|Delete)$/.test(e.key)) e.target.dataset.tippt = '1';
+  }, true);
+  // Auswahl mit der Maus (Kalender) wird weiterhin sofort übernommen
+  document.addEventListener('mousedown', (e) => { if (istFeld(e.target)) delete e.target.dataset.tippt; }, true);
+  document.addEventListener('change', (e) => {
+    if (!istFeld(e.target) || e.target.dataset.tippt !== '1') return;
+    e.stopImmediatePropagation();
+    e.target.dataset.offen = '1';
+  }, true);
+  document.addEventListener('focusout', (e) => { if (istFeld(e.target)) uebernehmen(e.target); }, true);
+})();
