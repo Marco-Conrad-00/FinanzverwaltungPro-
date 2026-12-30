@@ -538,7 +538,7 @@ button:disabled {
 #sp_tx_units_label:not(.hidden) input,
 #sp_tx_price_label:not(.hidden) input {
   border-color: var(--accent);
-  background: var(--card);
+  background: var(--paper);
 }
 #sp_tx_units_label:not(.hidden) input:focus,
 #sp_tx_price_label:not(.hidden) input:focus {

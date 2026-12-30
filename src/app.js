@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.88', date: '2026-12-30', changes: [
+    '**Behoben:** Das Buchungsfenster öffnet immer leer. Vorher stand der zuletzt gespeicherte Eintrag noch drin und ließ sich leicht doppelt buchen.',
+    '**Behoben:** Die Trefferliste der Wertpapiersuche hat einen Hintergrund und ist lesbar.',
+    '**Behoben:** Bei der Suche nach einer ISIN wird diese beim Wertpapier gespeichert.',
+  ]},
   { v: '1.0.87', date: '2026-12-30', changes: [
     '**Nur noch einmal geöffnet:** Ein zweiter Start holt das vorhandene Fenster nach vorn. Vorher konnten zwei Instanzen sich gegenseitig Einträge überschreiben.',
   ]},
@@ -5955,10 +5960,11 @@ function onFkWpSearch(query) {
 }
 function fkWertpapierWaehlen(r, name) {
   const local = WERTPAPIER_DB.find(w => w.symbol === r.symbol);
+  const gesuchteIsin = isinAusSuche(document.getElementById('fk_wp_search').value);
   document.getElementById('fk_wp_search').value = name;
   document.getElementById('fk_wp_name').value = name;
   document.getElementById('fk_wp_symbol').value = r.symbol || '';
-  document.getElementById('fk_wp_isin').value = (local && local.isin) || r.isin || '';
+  document.getElementById('fk_wp_isin').value = (local && local.isin) || r.isin || gesuchteIsin;
   const typ = (local && local.typ) || { EQUITY: 'aktie', ETF: 'etf', MUTUALFUND: 'fonds', CRYPTOCURRENCY: 'krypto' }[r.quoteType];
   if (typ) document.getElementById('fk_spar_typ').value = typ;
   document.getElementById('fk_wp_results').style.display = 'none';
@@ -6454,7 +6460,7 @@ function buildEtfLiveSection() {
     const tradesCount = p.trades.length;
     const typeBadge = '<span class="badge ' + (p.typ === 'etf' ? 'badge-green' : p.typ === 'aktie' ? 'badge-blue' : p.typ === 'fonds' ? 'badge-amber' : 'badge-muted') + '" style="font-size:9px">' + (p.typ === 'etf' ? 'ETF' : p.typ === 'aktie' ? 'AKTIE' : p.typ === 'fonds' ? 'FONDS' : (p.typ||'').toUpperCase()) + '</span>';
     const priceBtn = '<button class="btn-icon" onclick="setManualPrice(\'' + p.symbol + '\',' + (k?.kurs||'null') + ')" title="Kurs manuell eintragen" style="font-size:11px;padding:3px 7px;background:transparent;border:1px solid var(--border);border-radius:4px;cursor:pointer">✎ Kurs</button>';
-    return '<div style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;min-width:0">' +
+    return '<div style="background:var(--paper);border:1px solid var(--border);border-radius:10px;padding:14px 16px;min-width:0">' +
       '<div style="display:flex;align-items:start;justify-content:space-between;gap:8px;margin-bottom:4px">' +
         '<div style="font-size:13px;font-weight:700;line-height:1.3;flex:1;min-width:0">' + p.name + '</div>' +
         typeBadge +
@@ -6620,6 +6626,12 @@ function editSparenEntry(id) {
 window.editSparenEntry = editSparenEntry;
 
 // ── WERTPAPIER SEARCH UI ────────────────────────────────────────────────
+// Wurde nach einer ISIN gesucht, liefern die Treffer oft keine mit – dann gilt die Eingabe.
+function isinAusSuche(text) {
+  const q = String(text || '').trim().toUpperCase();
+  return /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(q) ? q : '';
+}
+
 let _wpSearchDebounce = null;
 function onWpSearchInput(query) {
   clearTimeout(_wpSearchDebounce);
@@ -6664,6 +6676,8 @@ async function selectWertpapier(symbol, name, quoteType) {
   // Look up in local DB for full details (ISIN/WKN)
   const local = WERTPAPIER_DB.find(wp => wp.symbol === symbol);
   // Fill manual fields
+  const gesuchteIsin = isinAusSuche(document.getElementById('sp_wp_search').value);
+  if (gesuchteIsin) document.getElementById('sp_isin').value = gesuchteIsin;
   document.getElementById('sp_etf_custom').value = name;
   document.getElementById('sp_ticker').value = symbol;
   document.getElementById('sp_wp_search').value = name;
@@ -11030,6 +11044,9 @@ function openQuickAdd(forceTab) {
   if (!modal) return;
   el('qa_date').value = today();
   el('qa_month').value = currentMonth;
+  // Jeder Aufruf beginnt leer – sonst bucht man den letzten Eintrag leicht doppelt
+  ['qa_amount', 'qa_desc'].forEach(id => { el(id).value = ''; el(id).style.borderColor = ''; });
+  el('qa_date').style.borderColor = '';
   modal.classList.remove('hidden');
   // Auto-select tab based on current page
   const tabMap = {
