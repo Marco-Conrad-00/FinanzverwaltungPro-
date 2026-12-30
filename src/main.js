@@ -8,6 +8,20 @@ let isQuiting = false;
 // Fix userData path to always use 'finanzverwaltung-pro' regardless of productName
 app.setPath('userData', path.join(app.getPath('appData'), 'finanzverwaltung-pro'));
 
+// ── NUR EINE INSTANZ ────────────────────────────────────────────────────────
+// Zwei laufende Apps speichern in dieselbe data.json; die ältere überschreibt
+// dabei still die neueren Einträge. Ein zweiter Start holt deshalb nur das
+// vorhandene Fenster nach vorn (auch aus dem Tray) und beendet sich sofort.
+// Muss nach setPath stehen: die Sperre gehört zum userData-Ordner.
+const ersteInstanz = app.requestSingleInstanceLock();
+if (!ersteInstanz) app.exit(0);
+app.on('second-instance', () => {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1440, height: 900, minWidth: 1100, minHeight: 700,
@@ -31,7 +45,7 @@ function createWindow() {
 // Ob der Hintergrund-/Tray-Betrieb gewünscht ist (vom Renderer gesetzt).
 let trayEnabled = false;
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => { if (ersteInstanz) createWindow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
 // ── ERINNERUNGEN: System-Tray + Benachrichtigungen ──────────────────────────

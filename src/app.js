@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.87', date: '2026-12-30', changes: [
+    '**Nur noch einmal geöffnet:** Ein zweiter Start holt das vorhandene Fenster nach vorn. Vorher konnten zwei Instanzen sich gegenseitig Einträge überschreiben.',
+  ]},
   { v: '1.0.86', date: '2026-12-30', changes: [
     '**Behoben: Datum von Hand eintippen.** Die Liste baut sich nicht mehr nach jeder Ziffer neu auf – übernommen wird beim Verlassen des Feldes oder mit Enter.',
     '**Behoben:** Eine neue Umbuchung landet im ausgewählten Monat und Jahr, nicht mehr beim heutigen Datum.',
