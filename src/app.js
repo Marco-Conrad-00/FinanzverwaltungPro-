@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.92', date: '2027-01-01', changes: [
+    '**Konto-Kacheln neu:** Der heutige Kontostand steht groß, Monatsende und Cashflow klein darunter.',
+  ] },
   { v: '1.0.91', date: '2027-01-01', changes: [
     '**Neu: Einmalige Einnahmen im Bank-Abgleich.** Ist das Geld noch nicht da, auf „noch offen“ stellen – es zählt dann erst am Monatsende, nicht im heutigen Stand.',
   ] },
@@ -3740,10 +3743,12 @@ function dashboard() {
       ${getKonten().filter(k => k.cashflow).map(k => {
         const cfM = kontoCashflowMonat(k.id, currentMonth);
         const saldo = kontoSaldo(k.id);
+        const ende = currentMonth === thisMonth() ? kontoSaldoPrognose(k.id, currentMonth) : saldo;
         return `<div class="kpi" data-kachel="konto:${k.id}" data-ziel="buchungen">
-        <div class="kpi-label">Cashflow · ${k.name}</div>
-        <div class="kpi-value ${cfM >= 0 ? 'positive' : 'negative'}">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</div>
-        <div class="kpi-sub">Saldo ${fmtEur(saldo)}${currentMonth === thisMonth() && kontoSaldoPrognose(k.id, currentMonth) !== saldo ? ' · Monatsende ' + fmtEur(kontoSaldoPrognose(k.id, currentMonth)) : ''}</div>
+        <div class="kpi-label">${k.name}</div>
+        <div class="kpi-value ${saldo >= 0 ? 'neutral' : 'negative'}">${fmtEur(saldo)}</div>
+        ${ende !== saldo ? `<div class="kpi-sub">Monatsende ${fmtEur(ende)}</div>` : ''}
+        <div class="kpi-sub">Cashflow <span style="color:var(${cfM >= 0 ? '--green' : '--red'})">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</span></div>
       </div>`; }).join('')}
       ${gemeinsamKonten().map(k => `<div class="kpi" data-kachel="gemeinsam:${k.id}" data-ziel="gemeinsam">
         <div class="kpi-label">👥 ${escapeHtml(k.name || 'Gemeinschaftskonto')}</div>
