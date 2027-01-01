@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.89', date: '2027-01-01', changes: [
+    '**Behoben:** Umbuchungen zählen im laufenden Monat erst ab ihrem Buchungstag in den Kontostand – wie Fixkosten. Vorher waren sie schon am 1. enthalten.',
+    '**Behoben:** Die Saldo-Diagnose rechnet wiederkehrende Umbuchungen für jeden Monat.',
+    '**Behoben:** Beim Jahreswechsel behalten wiederkehrende Umbuchungen ihren Buchungstag.',
+  ] },
   { v: '1.0.88', date: '2026-12-30', changes: [
     '**Behoben:** Das Buchungsfenster öffnet immer leer. Vorher stand der zuletzt gespeicherte Eintrag noch drin und ließ sich leicht doppelt buchen.',
     '**Behoben:** Die Trefferliste der Wertpapiersuche hat einen Hintergrund und ist lesbar.',
@@ -2086,6 +2091,19 @@ function toggleSpeseReceived(id) {
   if (typeof updateBadges === 'function') updateBadges();
   renderPage();
 }
+// Wie oft eine Umbuchung bis einschl. Monat `grenze` gebucht ist – tagesgenau:
+// im laufenden Monat zählt sie erst ab ihrem Buchungstag.
+function umbuchungFaktor(u, grenze) {
+  const start = u.month || (u.date||'').slice(0,7);
+  if (!start) return 0;
+  const tag = +String(u.date||'').slice(8,10) || 1;
+  let monate = [start];
+  if (u.wiederkehrend) {
+    const ende = u.endMonth && (!grenze || u.endMonth < grenze) ? u.endMonth : grenze;
+    monate = ende >= start ? monthsBetween(start, ende) : [];
+  }
+  return monate.filter(m => (!grenze || m <= grenze) && faelligkeitstagErreicht(tag, m, grenze)).length;
+}
 function kontoNetBis(kontoId, month) {
   const ausg = (state.ausgaben||[]).filter(a => (a.kontoId||defaultKontoId()) === kontoId && !a._korrektur && (!month || a.month <= month))
     .reduce((s,a) => s + (+a.amount||0), 0);
@@ -2137,16 +2155,8 @@ function kontoNetBis(kontoId, month) {
   // Wiederkehrende Umbuchungen zählen für jeden aktiven Monat einzeln.
   let umb = 0;
   (state.umbuchungen||[]).forEach(u => {
-    const start = u.month || (u.date||'').slice(0,7);
-    if (!start) return;
     const betrag = (+u.amount||0);
-    let faktor = 0;
-    if (!u.wiederkehrend) {
-      if (!grenze || start <= grenze) faktor = 1;
-    } else {
-      const ende = u.endMonth && u.endMonth < grenze ? u.endMonth : grenze;
-      if (ende >= start) faktor = monthsBetween(start, ende).length;
-    }
+    const faktor = umbuchungFaktor(u, grenze);
     if (!faktor) return;
     if (u.nachKonto === kontoId) umb += betrag * faktor;
     if (u.vonKonto === kontoId) umb -= betrag * faktor;
@@ -7191,10 +7201,9 @@ function saldoBreakdown(kontoId) {
   });
   // Umbuchungen
   (state.umbuchungen||[]).forEach(u => {
-    const um = u.month || (u.date||'').slice(0,7);
-    if (um > grenze) return;
-    if (u.nachKonto===kontoId) b.umbuchungen += (+u.amount||0);
-    if (u.vonKonto===kontoId)  b.umbuchungen -= (+u.amount||0);
+    const betrag = (+u.amount||0) * umbuchungFaktor(u, grenze);
+    if (u.nachKonto===kontoId) b.umbuchungen += betrag;
+    if (u.vonKonto===kontoId)  b.umbuchungen -= betrag;
   });
   // Gehalt/Nebenjob/Fixkosten/Einkäufe/Spesen
   months.forEach(m => {
@@ -13442,7 +13451,7 @@ function jwAnwenden(plan) {
     if (p.amount !== undefined && p.amount !== null && !isNaN(p.amount)) r.amount = jwRund(p.amount);
     return r;
   });
-  yd.umbuchungen = plan.umb.filter(p => p.uebernehmen).map(p => Object.assign({}, p.src, { id: uid(), month: ny + '-01', date: ny + '-01-01',
+  yd.umbuchungen = plan.umb.filter(p => p.uebernehmen).map(p => Object.assign({}, p.src, { id: uid(), month: ny + '-01', date: ny + '-01-' + (String(p.src.date||'').slice(8,10) || '01'),
     endMonth: (p.src.endMonth && p.src.endMonth >= ny + '-01') ? p.src.endMonth : '' }));
   // 3) Zähler: letzter Stand als Übertrag + optional aktueller Stand
   if (plan.opt.zaehler) {
