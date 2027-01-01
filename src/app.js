@@ -281,6 +281,10 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.93', date: '2027-01-01', changes: [
+    '**Neu: Guthabenzinsen.** Unter Einstellungen → Konten je Konto einen Zinssatz eintragen (jederzeit änderbar). Die Kachel zeigt die geschätzten Zinsen des Monats.',
+    '**Neu: Gutschrift buchen.** Im Bank-Abgleich den echten Zinsbetrag eintragen – erst dann zählt er zum Kontostand.',
+  ] },
   { v: '1.0.92', date: '2027-01-01', changes: [
     '**Konto-Kacheln neu:** Der heutige Kontostand steht groß, Monatsende und Cashflow klein darunter.',
   ] },
@@ -1920,6 +1924,7 @@ function updateKonto(id, field, val) {
   const k = kontoById(id);
   if (!k) return;
   if (field === 'start') val = +val || 0;
+  if (field === 'zinsSatz') val = Math.max(0, +String(val).replace(',', '.') || 0);
   k[field] = val;
   if (field === 'start') syncStartgeldAusKonten();
   saveData(); renderPage();
@@ -2162,6 +2167,63 @@ function abgleichPosten(m) {
   });
   return out.sort((a, b) => a.tag - b.tag || a.name.localeCompare(b.name));
 }
+// ── Guthabenzinsen ──────────────────────────────────────────────────────────
+// Satz je Konto (k.zinsSatz, % p. a.). Die Schätzung ist nur Anzeige: Auf den
+// Kontostand zählt erst die echte Gutschrift (Einnahme mit `zinsFuer`).
+function zinsMonatVor(m) {
+  const [y, mo] = m.split('-').map(Number);
+  return mo > 1 ? y + '-' + String(mo - 1).padStart(2, '0') : (y - 1) + '-12';
+}
+// Brutto, tagesgenau auf den Tagesendstand. Ohne Datum zählt ein Posten ab dem 1.
+function zinsSchaetzung(kontoId, m) {
+  const k = kontoById(kontoId), satz = k ? +k.zinsSatz || 0 : 0;
+  if (!satz || m.slice(0, 4) !== String(getSelectedYear())) return 0;
+  const [y, mo] = m.split('-').map(Number), tage = new Date(y, mo, 0).getDate();
+  const vorher = mo > 1 ? kontoSaldo(kontoId, zinsMonatVor(m)) : +k.start || 0;
+  const flow = new Array(tage + 1).fill(0), ist = String(kontoId), def = String(defaultKontoId());
+  const add = (tag, betrag) => { flow[Math.min(Math.max(+tag || 1, 1), tage)] += betrag; };
+  const meins = (x) => String(x.kontoId || def) === ist;
+  const tagVon = (x) => String(x.date || '').slice(0, 7) === m ? +String(x.date).slice(8, 10) : 1;
+  (state.ausgaben || []).forEach(x => { if (x.month === m && meins(x)) add(tagVon(x), -(+x.amount || 0)); });
+  (state.einkaeufe || []).forEach(x => { if (x.month === m && meins(x)) add(tagVon(x), -(+x.amount || 0)); });
+  (state.einnahmen || []).forEach(x => {
+    if (x.month === m && meins(x) && !x.bar && !['Gehalt', 'Nebenjob'].includes(x.type) && abgleichStatus('einn', x.id, m) !== 'offen') add(tagVon(x), +x.amount || 0);
+  });
+  (state.fixkosten || []).forEach(f => {
+    if (!fixkostenAktivImMonat(f, m) || abgleichStatus('fix', f.id, m) === 'start') return;
+    const l = f.sparenLink, b = fixkostBetrag(f, m);
+    if (String(f.kontoId || def) === ist) add(f.day, -b);
+    if (l && !l.extern && (!l.sparTyp || l.sparTyp === 'bargeld') && String(l.zielkonto) === ist) add(f.day, b);
+  });
+  (state.umbuchungen || []).forEach(u => {
+    if (!umbuchungAktivImMonat(u, m) || abgleichStatus('umb', u.id, m) === 'start') return;
+    const tag = String(u.date || '').slice(8, 10);
+    if (String(u.nachKonto) === ist) add(tag, +u.amount || 0);
+    if (String(u.vonKonto) === ist) add(tag, -(+u.amount || 0));
+  });
+  (state.regelEinnahmen || []).forEach(r => {
+    if ((r.startMonth && r.startMonth > m) || (r.endMonth && r.endMonth < m) || !meins(r) || abgleichStatus('regel', r.id, m) === 'start') return;
+    add(r.startTag, +r.amount || 0);
+  });
+  (state.sparen || []).forEach(x => {
+    const wp = x.wertpapier || x.etf;
+    if (x.txType === 'bestand' || x.skipCashflow || !wp || !(wp.symbol || wp.ticker)) return;
+    if (String(x.vonKonto || x.kontoId || '') === ist && (x.month || String(x.date || '').slice(0, 7)) === m) add(tagVon(x), -(+x.amount || 0));
+  });
+  let stand = vorher, summe = 0;
+  for (let t = 1; t <= tage; t++) { stand += flow[t]; summe += Math.max(stand, 0); }
+  return Math.round(summe * satz / 100 / 365 * 100) / 100;
+}
+function zinsGebucht(kontoId, fuer) {
+  return (state.einnahmen || []).find(e => e.zinsFuer === fuer && String(e.kontoId) === String(kontoId));
+}
+function zinsBuchen(kontoId, fuer, betrag) {
+  const k = kontoById(kontoId);
+  if (!k || !(betrag > 0) || zinsGebucht(kontoId, fuer) || thisMonth().slice(0, 4) !== String(getSelectedYear())) return false;
+  state.einnahmen.push({ id: uid(), month: thisMonth(), date: today(), type: 'Zinsen & Dividenden',
+    source: 'Zinsen ' + (k.name || 'Konto'), amount: Math.round(betrag * 100) / 100, bar: false, kontoId: k.id, zinsFuer: fuer });
+  return true;
+}
 function abgleichSetzen(art, id, m, status) {
   if (!state.abgleich) state.abgleich = { aktiv: false, status: {} };
   const key = art + ':' + id + ':' + m;
@@ -2185,6 +2247,19 @@ function abgleichDialog() {
     const d = Math.round((bank[id] - kontoSaldo(id, m)) * 100) / 100;
     return Math.abs(d) < 0.01 ? '✓ stimmt' : (d > 0 ? '+' : '') + fmtEur(d);
   };
+  const vormonat = zinsMonatVor(m);
+  const zinsBlock = () => {
+    const konten = getKonten().filter(k => +k.zinsSatz > 0);
+    if (!konten.length) return '';
+    const name = (x) => x.slice(5) + '/' + x.slice(0, 4);
+    return '<div style="font-weight:600;font-size:13px;margin:16px 0 6px">Zinsen für ' + name(vormonat) + '</div><div class="table-wrap"><table><thead><tr><th>Konto</th><th style="text-align:right">Geschätzt</th><th>Gutgeschrieben (€)</th><th></th></tr></thead><tbody>' +
+      konten.map(k => {
+        const b = zinsGebucht(k.id, vormonat), s = zinsSchaetzung(k.id, vormonat);
+        return '<tr><td>' + escapeHtml(k.name || 'Konto') + '<div style="font-size:11px;color:var(--muted)">' + String(+k.zinsSatz).replace('.', ',') + ' % p. a.</div></td><td class="amount">' +
+          (s ? fmtEur(s) : '–') + '</td>' + (b ? '<td colspan="2">✓ gebucht: ' + fmtEur(b.amount) + '</td>'
+          : '<td><input type="number" step="0.01" min="0" data-zins="' + k.id + '" style="width:120px;text-align:right;' + feld + '"></td><td><button class="btn btn-sm btn-ghost" data-zins-ok="' + k.id + '">Buchen</button></td>') + '</tr>';
+      }).join('') + '</tbody></table></div>';
+  };
   const zeichnen = () => {
     const alt = overlay.querySelector('[data-scroll]'), top = alt ? alt.scrollTop : 0;
     const konten = getKonten().map(k => '<tr><td>' + escapeHtml(k.name || 'Konto') + '</td><td class="amount">' + fmtEur(kontoSaldo(k.id, m)) +
@@ -2201,7 +2276,7 @@ function abgleichDialog() {
       '<label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:8px;cursor:pointer"><input type="checkbox" data-aktiv' + (state.abgleich.aktiv ? ' checked' : '') +
       '> Im laufenden Monat nur bestätigte Buchungen zählen</label></div>' +
       '<div data-scroll style="padding:16px 22px;overflow:auto;flex:1"><div class="table-wrap"><table><thead><tr><th>Konto</th><th style="text-align:right">Heute</th><th style="text-align:right">Monatsende</th><th>Laut Bank</th><th style="text-align:right">Differenz</th></tr></thead><tbody>' + konten +
-      '</tbody></table></div><div style="font-weight:600;font-size:13px;margin:16px 0 6px">Geplante Zahlungen in diesem Monat</div><div class="table-wrap"><table><thead><tr><th>Tag</th><th>Zahlung</th><th style="text-align:right">Betrag</th><th>Status</th></tr></thead><tbody>' +
+      '</tbody></table></div>' + zinsBlock() + '<div style="font-weight:600;font-size:13px;margin:16px 0 6px">Geplante Zahlungen in diesem Monat</div><div class="table-wrap"><table><thead><tr><th>Tag</th><th>Zahlung</th><th style="text-align:right">Betrag</th><th>Status</th></tr></thead><tbody>' +
       (rows || '<tr><td colspan="4">Keine geplanten Zahlungen.</td></tr>') + '</tbody></table></div>' +
       '<div style="font-size:12px;color:var(--muted);margin-top:8px">Monatsende enthält Gehalt und Nebenjob erst, wenn sie als erhalten markiert sind.</div></div>' +
       '<div style="padding:12px 22px;border-top:1px solid var(--border);display:flex;justify-content:flex-end"><button class="btn btn-primary" data-zu>Fertig</button></div></div>';
@@ -2223,7 +2298,12 @@ function abgleichDialog() {
     saveData(); zeichnen();
   });
   overlay.addEventListener('click', ev => {
-    if (ev.target.closest && ev.target.closest('[data-zu]')) { overlay.remove(); renderPage(); }
+    if (ev.target.closest && ev.target.closest('[data-zu]')) { overlay.remove(); renderPage(); return; }
+    const z = ev.target.closest && ev.target.closest('[data-zins-ok]');
+    if (!z) return;
+    const feldZ = overlay.querySelector('[data-zins="' + z.dataset.zinsOk + '"]');
+    if (zinsBuchen(z.dataset.zinsOk, vormonat, parseFloat(String(feldZ.value).replace(',', '.')))) { saveData(); zeichnen(); }
+    else showToast('Bitte den gutgeschriebenen Betrag eintragen', 'error');
   });
   zeichnen();
   document.body.appendChild(overlay);
@@ -3748,6 +3828,7 @@ function dashboard() {
         <div class="kpi-label">${k.name}</div>
         <div class="kpi-value ${saldo >= 0 ? 'neutral' : 'negative'}">${fmtEur(saldo)}</div>
         ${ende !== saldo ? `<div class="kpi-sub">Monatsende ${fmtEur(ende)}</div>` : ''}
+        ${+k.zinsSatz > 0 && currentMonth === thisMonth() ? `<div class="kpi-sub">Zinsen diesen Monat ca. ${fmtEur(zinsSchaetzung(k.id, currentMonth))}</div>` : ''}
         <div class="kpi-sub">Cashflow <span style="color:var(${cfM >= 0 ? '--green' : '--red'})">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</span></div>
       </div>`; }).join('')}
       ${gemeinsamKonten().map(k => `<div class="kpi" data-kachel="gemeinsam:${k.id}" data-ziel="gemeinsam">
@@ -7920,6 +8001,8 @@ function einstellungen() {
             <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap;cursor:pointer">
               <input type="checkbox" ${k.cashflow?'checked':''} onchange="updateKonto('${k.id}','cashflow',this.checked)" /> Cashflow
             </label>
+            <label style="display:flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap" title="Zinssatz pro Jahr auf das Guthaben, jederzeit änderbar. 0 = keine Zinsen">Zins
+              <input type="number" value="${+k.zinsSatz || 0}" step="0.05" min="0" onchange="updateKonto('${k.id}','zinsSatz',this.value)" style="width:70px;text-align:right" /> %</label>
             <span style="font-size:12px;color:var(--muted);white-space:nowrap">Saldo: ${fmtEur(kontoSaldo(k.id))}</span>
             <button class="btn-icon" onclick="setKontoIstStand('${k.id}')" title="Aktuellen Kontostand setzen – legt eine Korrektur-Buchung an, damit der Saldo deinem echten Stand entspricht" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🎯 Stand setzen</button>
             <button class="btn-icon" onclick="zeigeSaldoDiagnose('${k.id}')" title="Zeigt, woraus sich der Saldo zusammensetzt" style="width:auto;min-width:0;padding:0 8px;font-size:12px;white-space:nowrap;gap:4px">🔍 Diagnose</button>
@@ -13563,7 +13646,7 @@ function jwAnwenden(plan) {
   if (plan.opt.konten) {
     const ks = jwStartstaendeBerechnen(ny);
     if (ks.length) {
-      yd.konten = ks.map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: +k.start || 0 }));
+      yd.konten = ks.map(k => ({ id: k.id, name: k.name, cashflow: k.cashflow, start: +k.start || 0, zinsSatz: +k.zinsSatz || 0 }));
       yd.startBalance = jwRund(ks.reduce((s, k) => s + (+k.start || 0), 0));
       yd.startAusVorjahr = true;
       if (state.config && state.config.incomeKonten && state.config.incomeKonten[prev]) {
