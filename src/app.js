@@ -281,6 +281,11 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.90', date: '2027-01-01', changes: [
+    '**Neu: Bank-Abgleich** (Dashboard „✅ Abgleich“). Geplante Zahlungen lassen sich als gebucht bestätigen oder als „schon im Startstand“ markieren. Stand laut Bank eingeben und die Differenz sehen.',
+    '**Neu: Nur Bestätigtes zählen.** Auf Wunsch ändert im laufenden Monat erst eine bestätigte Zahlung den Kontostand.',
+    '**Neu: Monatsende.** Die Konto-Kacheln zeigen im laufenden Monat auch den Stand am Monatsende.',
+  ] },
   { v: '1.0.89', date: '2027-01-01', changes: [
     '**Behoben:** Umbuchungen zählen im laufenden Monat erst ab ihrem Buchungstag in den Kontostand – wie Fixkosten. Vorher waren sie schon am 1. enthalten.',
     '**Behoben:** Die Saldo-Diagnose rechnet wiederkehrende Umbuchungen für jeden Monat.',
@@ -1085,6 +1090,7 @@ function createEmptyYearData(year) {
 
 const DEFAULT_DATA_RAW = {
   dataVersion: 4,
+  abgleich: { aktiv: false, status: {} },
   gemeinsamKonten: [],
   currentYear: new Date().getFullYear(),
   selectedYear: new Date().getFullYear(),
@@ -1608,12 +1614,14 @@ async function loadData() {
   // ── Merge into state (preserves proxy properties) ───────────────────────
   const fields = ['meta','config','customCats','trash','imports','etfKurse','transactions',
                    'years','dataVersion','currentYear','selectedYear','backupHistory','yearEditUnlocked','reminders',
-                   'versicherungen','pv','pvConfig','spesenSaetze','arbeitszeit','arbeitszeitConfig','gemeinsamKonten'];
+                   'versicherungen','pv','pvConfig','spesenSaetze','arbeitszeit','arbeitszeitConfig','gemeinsamKonten','abgleich'];
   fields.forEach(f => { if (saved[f] !== undefined) state[f] = saved[f]; });
   if (!Array.isArray(state.reminders)) state.reminders = [];
   if (!Array.isArray(state.versicherungen)) state.versicherungen = [];
   if (!Array.isArray(state.arbeitszeit)) state.arbeitszeit = [];
   if (!Array.isArray(state.gemeinsamKonten)) state.gemeinsamKonten = [];
+  if (!state.abgleich || typeof state.abgleich !== 'object') state.abgleich = { aktiv: false, status: {} };
+  if (!state.abgleich.status) state.abgleich.status = {};
 
   if (state.meta.email  === undefined) state.meta.email  = '';
   if (state.meta.paypal === undefined) state.meta.paypal = '';
@@ -2091,6 +2099,117 @@ function toggleSpeseReceived(id) {
   if (typeof updateBadges === 'function') updateBadges();
   renderPage();
 }
+// ── Bank-Abgleich ───────────────────────────────────────────────────────────
+// state.abgleich = { aktiv, status: { 'art:id:YYYY-MM': 'start' | 'YYYY-MM-DD' } }
+// art = fix | umb | regel. 'start' = steckt schon im Startstand (zählt nie),
+// Datum = von der Bank gebucht. Ohne Status gilt der Fälligkeitstag; ist der
+// Abgleich aktiv, zählt im laufenden Monat nur Bestätigtes.
+let _abgleichPrognose = false;
+function abgleichStatus(art, id, m) {
+  return ((state.abgleich || {}).status || {})[art + ':' + id + ':' + m] || '';
+}
+function abgleichZaehlt(art, id, tag, m, grenze) {
+  const st = abgleichStatus(art, id, m);
+  if (st === 'start') return false;
+  if (st) return true;
+  const laufend = m === thisMonth() && grenze === m;
+  if (laufend && _abgleichPrognose) return true;
+  if (laufend && (state.abgleich || {}).aktiv) return false;
+  return faelligkeitstagErreicht(tag, m, grenze);
+}
+// Saldo am Monatsende: alle geplanten Zahlungen des Monats mitgerechnet.
+function kontoSaldoPrognose(kontoId, month) {
+  _abgleichPrognose = true;
+  try { return kontoSaldo(kontoId, month); } finally { _abgleichPrognose = false; }
+}
+// Geplante Zahlungen eines Monats, die den Kontostand bewegen.
+function abgleichPosten(m) {
+  const def = defaultKontoId(), ids = getKonten().map(k => String(k.id)), out = [];
+  const add = (art, id, tag, name, konto, betrag) => out.push({ art, id, tag: +tag || 1, name, konto, betrag, status: abgleichStatus(art, id, m) });
+  (state.fixkosten || []).forEach(f => {
+    if (!fixkostenAktivImMonat(f, m)) return;
+    const l = f.sparenLink;
+    const ziel = l && !l.extern && (!l.sparTyp || l.sparTyp === 'bargeld') && ids.includes(String(l.zielkonto)) ? l.zielkonto : null;
+    const quelle = f.kontoId || def;
+    const b = fixkostBetrag(f, m);
+    add('fix', f.id, f.day, f.name || '–', ziel ? kontoName(quelle) + ' → ' + kontoName(ziel) : kontoName(quelle), ziel ? b : -b);
+  });
+  (state.umbuchungen || []).forEach(u => {
+    if (!umbuchungAktivImMonat(u, m)) return;
+    add('umb', u.id, String(u.date || '').slice(8, 10), u.note || u.notiz || 'Umbuchung',
+      kontoName(u.vonKonto) + ' → ' + kontoName(u.nachKonto), +u.amount || 0);
+  });
+  (state.regelEinnahmen || []).forEach(r => {
+    if ((r.startMonth && r.startMonth > m) || (r.endMonth && r.endMonth < m)) return;
+    add('regel', r.id, r.startTag, r.name || r.source || r.desc || 'Wiederkehrende Einnahme', kontoName(r.kontoId || def), +r.amount || 0);
+  });
+  return out.sort((a, b) => a.tag - b.tag || a.name.localeCompare(b.name));
+}
+function abgleichSetzen(art, id, m, status) {
+  if (!state.abgleich) state.abgleich = { aktiv: false, status: {} };
+  const key = art + ':' + id + ':' + m;
+  if (status === 'gebucht') state.abgleich.status[key] = today();
+  else if (status === 'start') state.abgleich.status[key] = 'start';
+  else delete state.abgleich.status[key];
+}
+function abgleichDialog() {
+  const m = thisMonth();
+  if (String(getSelectedYear()) !== m.slice(0, 4)) { showToast('Bitte zuerst oben das Jahr ' + m.slice(0, 4) + ' wählen', 'error'); return; }
+  if (!requireUnlocked()) return;
+  if (!state.abgleich) state.abgleich = { aktiv: false, status: {} };
+  const bank = {};
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  const feld = 'padding:5px 7px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text)';
+  const diffText = (id) => {
+    if (bank[id] === undefined) return '–';
+    const d = Math.round((bank[id] - kontoSaldo(id, m)) * 100) / 100;
+    return Math.abs(d) < 0.01 ? '✓ stimmt' : (d > 0 ? '+' : '') + fmtEur(d);
+  };
+  const zeichnen = () => {
+    const alt = overlay.querySelector('[data-scroll]'), top = alt ? alt.scrollTop : 0;
+    const konten = getKonten().map(k => '<tr><td>' + escapeHtml(k.name || 'Konto') + '</td><td class="amount">' + fmtEur(kontoSaldo(k.id, m)) +
+      '</td><td class="amount">' + fmtEur(kontoSaldoPrognose(k.id, m)) + '</td><td><input type="number" step="0.01" data-bank="' + k.id +
+      '" value="' + (bank[k.id] !== undefined ? bank[k.id] : '') + '" style="width:120px;text-align:right;' + feld + '"></td><td class="amount" data-diff="' + k.id + '">' + diffText(k.id) + '</td></tr>').join('');
+    const posten = abgleichPosten(m);
+    const opt = (p, v, t) => '<option value="' + v + '"' + ((p.status === 'start' ? 'start' : p.status ? 'gebucht' : 'offen') === v ? ' selected' : '') + '>' + t + '</option>';
+    const rows = posten.map((p, i) => '<tr><td>' + p.tag + '.</td><td>' + escapeHtml(p.name) + '<div style="font-size:11px;color:var(--muted)">' + escapeHtml(p.konto) +
+      '</div></td><td class="amount">' + fmtEur(p.betrag) + '</td><td><select data-posten="' + i + '" style="' + feld + '">' +
+      opt(p, 'offen', state.abgleich.aktiv ? 'offen' : 'nach Termin') + opt(p, 'gebucht', '✓ gebucht') + opt(p, 'start', 'schon im Startstand') + '</select></td></tr>').join('');
+    overlay.innerHTML = '<div class="modal" style="width:min(780px,96vw);max-width:780px;padding:0;max-height:92vh;display:flex;flex-direction:column">' +
+      '<div style="padding:16px 22px;border-bottom:1px solid var(--border)"><h3 style="margin:0;font-size:16px;font-weight:600">✅ Bank-Abgleich ' + m.slice(5) + '/' + m.slice(0, 4) + '</h3>' +
+      '<label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:8px;cursor:pointer"><input type="checkbox" data-aktiv' + (state.abgleich.aktiv ? ' checked' : '') +
+      '> Im laufenden Monat nur bestätigte Buchungen zählen</label></div>' +
+      '<div data-scroll style="padding:16px 22px;overflow:auto;flex:1"><div class="table-wrap"><table><thead><tr><th>Konto</th><th style="text-align:right">Heute</th><th style="text-align:right">Monatsende</th><th>Laut Bank</th><th style="text-align:right">Differenz</th></tr></thead><tbody>' + konten +
+      '</tbody></table></div><div style="font-weight:600;font-size:13px;margin:16px 0 6px">Geplante Zahlungen in diesem Monat</div><div class="table-wrap"><table><thead><tr><th>Tag</th><th>Zahlung</th><th style="text-align:right">Betrag</th><th>Status</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="4">Keine geplanten Zahlungen.</td></tr>') + '</tbody></table></div>' +
+      '<div style="font-size:12px;color:var(--muted);margin-top:8px">Monatsende enthält Gehalt und Nebenjob erst, wenn sie als erhalten markiert sind.</div></div>' +
+      '<div style="padding:12px 22px;border-top:1px solid var(--border);display:flex;justify-content:flex-end"><button class="btn btn-primary" data-zu>Fertig</button></div></div>';
+    overlay._posten = posten;
+    overlay.querySelector('[data-scroll]').scrollTop = top;
+  };
+  overlay.addEventListener('change', ev => {
+    const t = ev.target;
+    if (t.dataset.bank !== undefined) {
+      const n = parseFloat(String(t.value).replace(',', '.'));
+      if (isNaN(n)) delete bank[t.dataset.bank]; else bank[t.dataset.bank] = n;
+      const z = overlay.querySelector('[data-diff="' + t.dataset.bank + '"]');
+      if (z) z.textContent = diffText(t.dataset.bank);
+      return;
+    }
+    if (t.dataset.aktiv !== undefined) state.abgleich.aktiv = t.checked;
+    else if (t.dataset.posten !== undefined) { const p = overlay._posten[+t.dataset.posten]; abgleichSetzen(p.art, p.id, m, t.value); }
+    else return;
+    saveData(); zeichnen();
+  });
+  overlay.addEventListener('click', ev => {
+    if (ev.target.closest && ev.target.closest('[data-zu]')) { overlay.remove(); renderPage(); }
+  });
+  zeichnen();
+  document.body.appendChild(overlay);
+}
+window.abgleichDialog = abgleichDialog;
+
 // Wie oft eine Umbuchung bis einschl. Monat `grenze` gebucht ist – tagesgenau:
 // im laufenden Monat zählt sie erst ab ihrem Buchungstag.
 function umbuchungFaktor(u, grenze) {
@@ -2102,7 +2221,7 @@ function umbuchungFaktor(u, grenze) {
     const ende = u.endMonth && (!grenze || u.endMonth < grenze) ? u.endMonth : grenze;
     monate = ende >= start ? monthsBetween(start, ende) : [];
   }
-  return monate.filter(m => (!grenze || m <= grenze) && faelligkeitstagErreicht(tag, m, grenze)).length;
+  return monate.filter(m => (!grenze || m <= grenze) && abgleichZaehlt('umb', u.id, tag, m, grenze)).length;
 }
 function kontoNetBis(kontoId, month) {
   const ausg = (state.ausgaben||[]).filter(a => (a.kontoId||defaultKontoId()) === kontoId && !a._korrektur && (!month || a.month <= month))
@@ -2122,7 +2241,7 @@ function kontoNetBis(kontoId, month) {
     const end = r.endMonth || grenze;
     // Monate von start bis min(end, grenze) zählen – tagesgenau im Startmonat.
     const bisM = (end < grenze) ? end : grenze;
-    if (bisM >= start) monthsBetween(start, bisM).forEach((m2) => { if (faelligkeitstagErreicht(r.startTag, m2, grenze)) regel += (+r.amount||0); });
+    if (bisM >= start) monthsBetween(start, bisM).forEach((m2) => { if (abgleichZaehlt('regel', r.id, r.startTag, m2, grenze)) regel += (+r.amount||0); });
   });
   // Fixkosten-Sparen mit Zielkonto = diesem Konto: monatliche Sparbeträge gutschreiben.
   // Nur Bargeld-Sparen (kein Wertpapierkauf) zählt als Cash-Zufluss aufs Konto.
@@ -2134,7 +2253,7 @@ function kontoNetBis(kontoId, month) {
     const start = f.start || (yr + '-01');
     const end = f.end || grenze;
     const bisM = (end < grenze) ? end : grenze;
-    if (bisM >= start) monthsBetween(start, bisM).forEach((m) => { if (fixkostenAktivImMonat(f, m) && faelligkeitstagErreicht(f.day, m, grenze)) sparTransfer += fixkostBetrag(f, m); });
+    if (bisM >= start) monthsBetween(start, bisM).forEach((m) => { if (fixkostenAktivImMonat(f, m) && abgleichZaehlt('fix', f.id, f.day, m, grenze)) sparTransfer += fixkostBetrag(f, m); });
   });
   // Wertpapierkäufe mindern das Verrechnungskonto.
   // Ohne das erschiene dasselbe Geld doppelt: einmal als Kontoguthaben und
@@ -2175,7 +2294,7 @@ function kontoNetBis(kontoId, month) {
     // Tagesgenau: zählt im laufenden Monat erst ab dem Fälligkeitstag (f.day).
     (state.fixkosten||[]).forEach(f => {
       if ((f.kontoId||def) !== kontoId) return;
-      if (fixkostenAktivImMonat(f, m) && faelligkeitstagErreicht(f.day, m, grenze)) sonst -= fixkostBetrag(f, m);
+      if (fixkostenAktivImMonat(f, m) && abgleichZaehlt('fix', f.id, f.day, m, grenze)) sonst -= fixkostBetrag(f, m);
     });
     // Einkäufe mindern ihr zugeordnetes Konto (Default für Altbestand).
     (state.einkaeufe||[]).forEach(e => {
@@ -3574,6 +3693,7 @@ function dashboard() {
   return `
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:8px;align-items:center">
       ${dashBearbeiten ? '<span style="font-size:12px;color:var(--muted);margin-right:auto">Ziehen zum Verschieben, ✕ zum Ausblenden.</span><button class="btn btn-ghost btn-sm" onclick="dashZuruecksetzen()">Zurücksetzen</button>' : ''}
+      <button class="btn btn-ghost btn-sm" onclick="abgleichDialog()" title="Offene und gebuchte Zahlungen dieses Monats mit der Bank abgleichen">✅ Abgleich</button>
       <button class="btn ${dashBearbeiten ? 'btn-primary' : 'btn-ghost'} btn-sm" onclick="dashAnpassenUmschalten()">${dashBearbeiten ? '✓ Fertig' : '⚙ Anpassen'}</button>
     </div>
     <div class="kpi-grid dash-kacheln" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
@@ -3606,7 +3726,7 @@ function dashboard() {
         return `<div class="kpi" data-kachel="konto:${k.id}" data-ziel="buchungen">
         <div class="kpi-label">Cashflow · ${k.name}</div>
         <div class="kpi-value ${cfM >= 0 ? 'positive' : 'negative'}">${cfM >= 0 ? '+' : ''}${fmtEur(cfM)}</div>
-        <div class="kpi-sub">Saldo ${fmtEur(saldo)}</div>
+        <div class="kpi-sub">Saldo ${fmtEur(saldo)}${currentMonth === thisMonth() && kontoSaldoPrognose(k.id, currentMonth) !== saldo ? ' · Monatsende ' + fmtEur(kontoSaldoPrognose(k.id, currentMonth)) : ''}</div>
       </div>`; }).join('')}
       ${gemeinsamKonten().map(k => `<div class="kpi" data-kachel="gemeinsam:${k.id}" data-ziel="gemeinsam">
         <div class="kpi-label">👥 ${escapeHtml(k.name || 'Gemeinschaftskonto')}</div>
@@ -7191,13 +7311,13 @@ function saldoBreakdown(kontoId) {
   // Wiederkehrende Einnahmen
   (state.regelEinnahmen||[]).forEach(r => {
     if ((r.kontoId||def)!==kontoId) return;
-    months.forEach(m => { if ((!r.startMonth||r.startMonth<=m)&&(!r.endMonth||r.endMonth>=m)&&faelligkeitstagErreicht(r.startTag, m, grenze)) b.regelEinnahmen += (+r.amount||0); });
+    months.forEach(m => { if ((!r.startMonth||r.startMonth<=m)&&(!r.endMonth||r.endMonth>=m)&&abgleichZaehlt('regel', r.id, r.startTag, m, grenze)) b.regelEinnahmen += (+r.amount||0); });
   });
   // Sparpläne (intern) → Gutschrift Zielkonto
   (state.fixkosten||[]).forEach(f => {
     if (!f.sparenLink || f.sparenLink.extern || f.sparenLink.zielkonto!==kontoId) return;
     if (f.sparenLink.sparTyp && f.sparenLink.sparTyp!=='bargeld') return;
-    months.forEach(m => { if (m<=grenze && fixkostenAktivImMonat(f, m) && faelligkeitstagErreicht(f.day, m, grenze)) b.sparTransfer += fixkostBetrag(f, m); });
+    months.forEach(m => { if (m<=grenze && fixkostenAktivImMonat(f, m) && abgleichZaehlt('fix', f.id, f.day, m, grenze)) b.sparTransfer += fixkostBetrag(f, m); });
   });
   // Umbuchungen
   (state.umbuchungen||[]).forEach(u => {
@@ -7212,7 +7332,7 @@ function saldoBreakdown(kontoId) {
     if (getNebenjobKonto(yr)===kontoId && incomeReceived(m,'nebenjob')) b.nebenjob += (+inc.nebenjob||0);
     (state.fixkosten||[]).forEach(f => {
       if ((f.kontoId||def)!==kontoId) return;
-      if (fixkostenAktivImMonat(f, m) && faelligkeitstagErreicht(f.day, m, grenze)) b.fixkosten -= fixkostBetrag(f, m);
+      if (fixkostenAktivImMonat(f, m) && abgleichZaehlt('fix', f.id, f.day, m, grenze)) b.fixkosten -= fixkostBetrag(f, m);
     });
     (state.einkaeufe||[]).forEach(e => { if (e.month===m && (e.kontoId||def)===kontoId) b.einkaeufe -= (+e.amount||0); });
     (state.spesen||[]).forEach(t => { if (t.month===m && (t.kontoId||def)===kontoId) b.spesen += (+(t.allowance||0) - +(t.ausgaben||0)); });
@@ -7764,7 +7884,7 @@ function einstellungen() {
         </label>
         <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px;padding-top:14px;border-top:1px solid var(--border)">
           <strong>Konten</strong>
-          <button class="btn btn-sm btn-ghost" onclick="jwIstAbgleich()" title="Alle Konten und das Depot auf einmal mit den tatsächlichen Ständen zum 01.01. abgleichen">🎯 Ist-Stände zum 01.01.</button> <button class="btn btn-sm btn-primary" onclick="addKonto()">+ Konto</button>
+          <button class="btn btn-sm btn-ghost" onclick="jwIstAbgleich()" title="Alle Konten und das Depot auf einmal mit den tatsächlichen Ständen zum 01.01. abgleichen">🎯 Ist-Stände zum 01.01.</button> <button class="btn btn-sm btn-ghost" onclick="abgleichDialog()">✅ Bank-Abgleich</button> <button class="btn btn-sm btn-primary" onclick="addKonto()">+ Konto</button>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
           Lege deine Konten an (z.B. Girokonto, Trade). Häkchen „Cashflow" = Buchungen
@@ -8940,6 +9060,7 @@ async function resetApp() {
   state.pv = {};
   state.pvConfig = { jahre: [], chartJahre: [], vergleichAktiv: false };
   state.arbeitszeitConfig = {};
+  state.abgleich = { aktiv: false, status: {} };
   saveData();
   // Clear saved data on disk too
   if (window.EA) window.EA.saveData('{}').catch(()=>{});
