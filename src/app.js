@@ -281,6 +281,9 @@ async function checkGeldEingang() {
 // Format je Eintrag: { v: 'Version', date: 'YYYY-MM-DD', changes: ['...','...'] }
 // Änderungen dürfen mit **Fett** Markierung versehen werden.
 const CHANGELOG = [
+  { v: '1.0.91', date: '2027-01-01', changes: [
+    '**Neu: Einmalige Einnahmen im Bank-Abgleich.** Ist das Geld noch nicht da, auf „noch offen“ stellen – es zählt dann erst am Monatsende, nicht im heutigen Stand.',
+  ] },
   { v: '1.0.90', date: '2027-01-01', changes: [
     '**Neu: Bank-Abgleich** (Dashboard „✅ Abgleich“). Geplante Zahlungen lassen sich als gebucht bestätigen oder als „schon im Startstand“ markieren. Stand laut Bank eingeben und die Differenz sehen.',
     '**Neu: Nur Bestätigtes zählen.** Auf Wunsch ändert im laufenden Monat erst eine bestätigte Zahlung den Kontostand.',
@@ -2108,6 +2111,10 @@ let _abgleichPrognose = false;
 function abgleichStatus(art, id, m) {
   return ((state.abgleich || {}).status || {})[art + ':' + id + ':' + m] || '';
 }
+// Einmalige Einnahme, die noch nicht auf dem Konto ist (zählt nur am Monatsende).
+function abgleichOffen(e) {
+  return !_abgleichPrognose && abgleichStatus('einn', e.id, e.month) === 'offen';
+}
 function abgleichZaehlt(art, id, tag, m, grenze) {
   const st = abgleichStatus(art, id, m);
   if (st === 'start') return false;
@@ -2143,12 +2150,21 @@ function abgleichPosten(m) {
     if ((r.startMonth && r.startMonth > m) || (r.endMonth && r.endMonth < m)) return;
     add('regel', r.id, r.startTag, r.name || r.source || r.desc || 'Wiederkehrende Einnahme', kontoName(r.kontoId || def), +r.amount || 0);
   });
+  (state.einnahmen || []).forEach(e => {
+    if (e._korrektur || e.bar || ['Gehalt', 'Nebenjob'].includes(e.type)) return;
+    const offen = abgleichStatus('einn', e.id, e.month) === 'offen';
+    if (e.month !== m && !(offen && e.month < m)) return;
+    out.push({ art: 'einn', id: e.id, m: e.month, tag: +String(e.date || '').slice(8, 10) || 1, name: e.source || e.desc || 'Einnahme',
+      konto: kontoName(e.kontoId || def), betrag: +e.amount || 0, status: offen ? 'offen' : 'gebucht' });
+  });
   return out.sort((a, b) => a.tag - b.tag || a.name.localeCompare(b.name));
 }
 function abgleichSetzen(art, id, m, status) {
   if (!state.abgleich) state.abgleich = { aktiv: false, status: {} };
   const key = art + ':' + id + ':' + m;
-  if (status === 'gebucht') state.abgleich.status[key] = today();
+  if (art === 'einn') {   // einmalige Einnahmen zählen ohne Eintrag als gebucht
+    if (status === 'offen') state.abgleich.status[key] = 'offen'; else delete state.abgleich.status[key];
+  } else if (status === 'gebucht') state.abgleich.status[key] = today();
   else if (status === 'start') state.abgleich.status[key] = 'start';
   else delete state.abgleich.status[key];
 }
@@ -2172,10 +2188,11 @@ function abgleichDialog() {
       '</td><td class="amount">' + fmtEur(kontoSaldoPrognose(k.id, m)) + '</td><td><input type="number" step="0.01" data-bank="' + k.id +
       '" value="' + (bank[k.id] !== undefined ? bank[k.id] : '') + '" style="width:120px;text-align:right;' + feld + '"></td><td class="amount" data-diff="' + k.id + '">' + diffText(k.id) + '</td></tr>').join('');
     const posten = abgleichPosten(m);
-    const opt = (p, v, t) => '<option value="' + v + '"' + ((p.status === 'start' ? 'start' : p.status ? 'gebucht' : 'offen') === v ? ' selected' : '') + '>' + t + '</option>';
+    const opt = (p, v, t) => '<option value="' + v + '"' + ((p.status === 'start' ? 'start' : p.status && p.status !== 'offen' ? 'gebucht' : 'offen') === v ? ' selected' : '') + '>' + t + '</option>';
     const rows = posten.map((p, i) => '<tr><td>' + p.tag + '.</td><td>' + escapeHtml(p.name) + '<div style="font-size:11px;color:var(--muted)">' + escapeHtml(p.konto) +
       '</div></td><td class="amount">' + fmtEur(p.betrag) + '</td><td><select data-posten="' + i + '" style="' + feld + '">' +
-      opt(p, 'offen', state.abgleich.aktiv ? 'offen' : 'nach Termin') + opt(p, 'gebucht', '✓ gebucht') + opt(p, 'start', 'schon im Startstand') + '</select></td></tr>').join('');
+      (p.art === 'einn' ? opt(p, 'offen', 'noch offen') + opt(p, 'gebucht', '✓ gebucht')
+        : opt(p, 'offen', state.abgleich.aktiv ? 'offen' : 'nach Termin') + opt(p, 'gebucht', '✓ gebucht') + opt(p, 'start', 'schon im Startstand')) + '</select></td></tr>').join('');
     overlay.innerHTML = '<div class="modal" style="width:min(780px,96vw);max-width:780px;padding:0;max-height:92vh;display:flex;flex-direction:column">' +
       '<div style="padding:16px 22px;border-bottom:1px solid var(--border)"><h3 style="margin:0;font-size:16px;font-weight:600">✅ Bank-Abgleich ' + m.slice(5) + '/' + m.slice(0, 4) + '</h3>' +
       '<label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:8px;cursor:pointer"><input type="checkbox" data-aktiv' + (state.abgleich.aktiv ? ' checked' : '') +
@@ -2198,7 +2215,7 @@ function abgleichDialog() {
       return;
     }
     if (t.dataset.aktiv !== undefined) state.abgleich.aktiv = t.checked;
-    else if (t.dataset.posten !== undefined) { const p = overlay._posten[+t.dataset.posten]; abgleichSetzen(p.art, p.id, m, t.value); }
+    else if (t.dataset.posten !== undefined) { const p = overlay._posten[+t.dataset.posten]; abgleichSetzen(p.art, p.id, p.m || m, t.value); }
     else return;
     saveData(); zeichnen();
   });
@@ -2226,7 +2243,7 @@ function umbuchungFaktor(u, grenze) {
 function kontoNetBis(kontoId, month) {
   const ausg = (state.ausgaben||[]).filter(a => (a.kontoId||defaultKontoId()) === kontoId && !a._korrektur && (!month || a.month <= month))
     .reduce((s,a) => s + (+a.amount||0), 0);
-  const einn = (state.einnahmen||[]).filter(e => (e.kontoId||defaultKontoId()) === kontoId && !e._korrektur && (!month || e.month <= month) && !['Gehalt','Nebenjob'].includes(e.type))
+  const einn = (state.einnahmen||[]).filter(e => (e.kontoId||defaultKontoId()) === kontoId && !e._korrektur && (!month || e.month <= month) && !['Gehalt','Nebenjob'].includes(e.type) && !abgleichOffen(e))
     .reduce((s,e) => s + (+e.amount||0), 0);
   // Wiederkehrende Einnahmen dieses Kontos: für jeden aktiven Monat bis 'month' zählen.
   let regel = 0;
@@ -7295,7 +7312,7 @@ function saldoBreakdown(kontoId) {
   (state.einnahmen||[]).forEach(e => {
     if ((e.kontoId||def)!==kontoId || e._korrektur || e.bar) return;
     if (['Gehalt','Nebenjob'].includes(e.type)) return;
-    if ((e.month||'') > grenze) return;
+    if ((e.month||'') > grenze || abgleichOffen(e)) return;
     b.einnahmen += (+e.amount||0);
   });
   (state.ausgaben||[]).forEach(a => {
